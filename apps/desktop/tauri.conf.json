@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ProcOrbit Fixture",
+  "version": "0.1.0",
+  "identifier": "com.procorbit.fixture",
+  "build": {
+    "frontendDist": "dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": ["main-fixture"],
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; img-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+    },
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "ProcOrbit — Controlled Fixture",
+        "width": 980,
+        "height": 680,
+        "minWidth": 720,
+        "minHeight": 480
+      }
+    ]
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/procorbit.ico"]
+  }
+}

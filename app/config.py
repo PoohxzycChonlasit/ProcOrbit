@@ -33,10 +33,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "history_limit": 200,
     "db_sample_interval_sec": 10.0,
     "sample_retention_days": 7,
+    "history_retention_days": 90,
+    "history_max_closed_sessions": 10000,
     "notification_cooldown_sec": 90,
     "notifications_enabled": True,
     # Detailed script/command/path metadata in Python history requires opt-in.
     "persist_python_metadata": False,
+    # Universal non-Python process history is opt-in. Python keeps its
+    # established history behavior.
+    "workload_history_enabled": False,
+    # Full origin paths and safe, redacted launch arguments require opt-in.
+    "persist_workload_origin_details": False,
     "launch_hidden": True,
     "window_geometry": None,
     "watch_python_names": [

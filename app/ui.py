@@ -4,15 +4,27 @@ import base64
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 import psutil
-from PySide6.QtCore import QLocale, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QGuiApplication, QPixmap
+from PySide6.QtCore import QLocale, QRect, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -20,6 +32,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -29,14 +42,18 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from config import APP_NAME, CONFIG_PATH, DB_PATH, load_config, save_config
-from monitor import MonitorWorker, script_info
+from monitor import MonitorWorker, PsutilProcessSource, script_info
+from expandable_home import ExpandableProcessHome
 from process_inventory import ProcessSnapshot
+from process_origin_dialog import ProcessOriginDialog
 from process_window import ProcessWindow
+from process_classifier import CATEGORIES
 
 
 COLORS = {
@@ -214,12 +231,17 @@ def virtualenv_for_executable(executable):
     return None
 
 
-def exact_detail_fields(pid, expected_created_at):
+def exact_detail_fields(pid, expected_created_at, process_source=None):
     fields = {"exe": "Unavailable", "cmdline": "Unavailable", "cwd": "Unavailable"}
     if expected_created_at is None:
         return {**{key: "Identity unavailable" for key in fields}, "_argv": None}
+    source = (
+        PsutilProcessSource() if process_source is None else process_source
+    )
     try:
-        proc = psutil.Process(int(pid))
+        proc = source.lookup(int(pid))
+        if proc is None:
+            return {**fields, "_argv": None}
         actual = proc.create_time()
         if abs(float(actual) - float(expected_created_at)) > 0.01:
             return {
@@ -246,10 +268,12 @@ def exact_detail_fields(pid, expected_created_at):
     return {**fields, "_argv": list(argv) if argv else None}
 
 
-def enrich_details(row: dict):
+def enrich_details(row: dict, process_source=None):
     parent = dict(row.get("parent_process") or {})
     if parent.get("pid"):
-        details = exact_detail_fields(parent["pid"], parent.get("created_at"))
+        details = exact_detail_fields(
+            parent["pid"], parent.get("created_at"), process_source
+        )
         parent["exe"] = details["exe"]
         parent["cmdline"] = details["cmdline"]
     else:
@@ -258,7 +282,9 @@ def enrich_details(row: dict):
     tree = []
     for source in row.get("process_tree", []):
         node = dict(source)
-        details = exact_detail_fields(node.get("pid"), node.get("created_at"))
+        details = exact_detail_fields(
+            node.get("pid"), node.get("created_at"), process_source
+        )
         node.update({key: value for key, value in details.items() if key != "_argv"})
         if node.get("is_python"):
             cwd = node.get("cwd")
@@ -378,6 +404,59 @@ class HistoryRow(QFrame):
         box = QVBoxLayout(self)
         box.setContentsMargins(6, 4, 6, 4)
         box.setSpacing(2)
+        if row.get("runtime_kind", "python") != "python":
+            status = str(row.get("session_status") or "unavailable")
+            if row.get("observation_state") == "open":
+                state_text = (
+                    "Running · monitoring active"
+                    if status == "running" else
+                    "Process present · latest observation uncertain"
+                    if status == "unavailable" else
+                    "Monitoring interrupted"
+                )
+                observed_duration = max(
+                    0.0,
+                    float(row.get("last_seen_at") or 0.0)
+                    - float(row.get("first_seen_at") or 0.0),
+                )
+            elif status == "observed_exit":
+                state_text = "Exit observed · task outcome unknown"
+                observed_duration = row.get("duration_s")
+            elif status == "monitoring_interrupted":
+                state_text = "Monitoring interrupted · exit time unknown"
+                observed_duration = None
+            else:
+                state_text = "Observation ended · process state uncertain"
+                observed_duration = None
+            category = str(row.get("category") or "Unknown")
+            name = str(row.get("process_name") or "Development process")
+            workspace = row.get("workspace_label") or (
+                "Origin " + str(row.get("attribution_status") or "unavailable")
+            )
+            sample_count = int(row.get("sample_count") or 0)
+            resource_summary = (
+                "Resources pending first sample"
+                if sample_count <= 0 else
+                f"CPU avg {fmt_value(row.get('avg_cpu_pct'), '%')} · "
+                f"RAM avg {fmt_memory(row.get('avg_rss_mb'))} · "
+                f"RAM peak {fmt_memory(row.get('max_rss_mb'))}"
+            )
+            self.title = QLabel(f"{category} · {name} · PID {row.get('pid')}")
+            self.title.setObjectName("processName")
+            self.title.setWordWrap(True)
+            self.title.setToolTip(name)
+            self.summary = QLabel(
+                f"{workspace} · {state_text} · Observed {fmt_duration(observed_duration)} · "
+                f"{resource_summary}"
+            )
+            self.summary.setObjectName("path")
+            self.summary.setWordWrap(True)
+            self.summary.setToolTip(str(row.get("workspace_path") or workspace))
+            box.addWidget(self.title)
+            box.addWidget(self.summary)
+            for label in (self.title, self.summary):
+                label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            return
         health = row.get("run_health") or {}
         score = health.get("score")
         if score is None:
@@ -457,19 +536,57 @@ class SettingsDialog(QDialog):
         self.persist_python_metadata.setChecked(
             bool(config.get("persist_python_metadata", False))
         )
+        self.workload_history = QCheckBox(
+            "Save universal application and background process history"
+        )
+        self.workload_history.setChecked(
+            bool(config.get("workload_history_enabled", False))
+        )
+        self.workload_origin_details = QCheckBox(
+            "Save full origin paths and redacted launch arguments"
+        )
+        self.workload_origin_details.setChecked(
+            bool(config.get("persist_workload_origin_details", False))
+        )
+        self.workload_origin_details.setEnabled(self.workload_history.isChecked())
+        self.workload_history.toggled.connect(self.workload_origin_details.setEnabled)
         self.visible_poll = self._double(config.get("poll_interval_sec", 2.0), 1.0, 10.0)
         self.hidden_poll = self._double(config.get("hidden_poll_interval_sec", 3.0), 2.0, 30.0)
         self.retention = QSpinBox()
         self.retention.setLocale(QLocale.c())
         self.retention.setRange(1, 90)
         self.retention.setValue(int(config.get("sample_retention_days", 7)))
+        self.history_retention = QSpinBox()
+        self.history_retention.setLocale(QLocale.c())
+        self.history_retention.setRange(1, 365)
+        self.history_retention.setValue(int(config.get("history_retention_days", 90)))
+        self.history_session_cap = QSpinBox()
+        self.history_session_cap.setLocale(QLocale.c())
+        self.history_session_cap.setRange(100, 100000)
+        self.history_session_cap.setSingleStep(1000)
+        self.history_session_cap.setValue(
+            int(config.get("history_max_closed_sessions", 10000))
+        )
+        history_disclosure = QLabel(
+            "Stored only on this device. Universal non-Python history is opt-in "
+            "and bounded by age and session count; existing Python history keeps "
+            "its established retention behavior. Environment variables and raw "
+            "command lines are never saved."
+        )
+        history_disclosure.setObjectName("summary")
+        history_disclosure.setWordWrap(True)
         form.addRow(self.startup)
         form.addRow(self.hidden)
         form.addRow(self.notifications)
         form.addRow(self.persist_python_metadata)
+        form.addRow(history_disclosure)
+        form.addRow(self.workload_history)
+        form.addRow(self.workload_origin_details)
         form.addRow("Visible polling (seconds)", self.visible_poll)
         form.addRow("Hidden polling (seconds)", self.hidden_poll)
         form.addRow("Sample retention (days)", self.retention)
+        form.addRow("Universal session retention (days)", self.history_retention)
+        form.addRow("Maximum closed universal sessions", self.history_session_cap)
         self.settings_scroll.setWidget(form_widget)
         root.addWidget(self.settings_scroll, 1)
 
@@ -503,18 +620,29 @@ class SettingsDialog(QDialog):
         updated["launch_hidden"] = self.hidden.isChecked()
         updated["notifications_enabled"] = self.notifications.isChecked()
         updated["persist_python_metadata"] = self.persist_python_metadata.isChecked()
+        updated["workload_history_enabled"] = self.workload_history.isChecked()
+        updated["persist_workload_origin_details"] = (
+            self.workload_history.isChecked()
+            and self.workload_origin_details.isChecked()
+        )
         updated["poll_interval_sec"] = self.visible_poll.value()
         updated["hidden_poll_interval_sec"] = self.hidden_poll.value()
         updated["sample_retention_days"] = self.retention.value()
+        updated["history_retention_days"] = self.history_retention.value()
+        updated["history_max_closed_sessions"] = self.history_session_cap.value()
         return updated, self.startup.isChecked()
 
 
 class MonitorWindow(QMainWindow):
     HISTORY_PAGE_SIZE = 50
+    alert_received = Signal(str, str)
 
     def __init__(self, worker: MonitorWorker, icon: QIcon, config: dict, parent=None):
         super().__init__(parent)
         self.worker = worker
+        self.process_source = getattr(worker, "process_source", None)
+        if self.process_source is None:
+            self.process_source = PsutilProcessSource()
         self.icon = icon
         self.config = config
         self.active_rows: list[dict] = []
@@ -526,6 +654,7 @@ class MonitorWindow(QMainWindow):
         self.history_generation = 0
         self.history_cursor: tuple[float, int] | None = None
         self.history_page_cursor: tuple[float, int] | None = None
+        self.history_filter_since: float | None = None
         self.history_previous_cursors: list[tuple[float, int] | None] = []
         self.history_has_more = False
         self.history_loading = False
@@ -539,12 +668,12 @@ class MonitorWindow(QMainWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(icon)
-        self.setMinimumSize(340, 230)
+        self.setMinimumSize(500, 420)
         self.setWindowFlags(
             Qt.Window | Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint
             | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
         )
-        self.resize(430, 340)
+        self.resize(980, 680)
 
         root = QWidget()
         root.setObjectName("root")
@@ -560,6 +689,9 @@ class MonitorWindow(QMainWindow):
             QLabel#warning {{ color:{COLORS['WATCH']}; font-size:9px; }}
             QPushButton {{ background:transparent; color:{COLORS['secondary']}; border:1px solid transparent; padding:3px 7px; min-height:24px; max-height:28px; font-family:'Segoe UI'; font-size:10px; }}
             QPushButton:hover {{ background:{COLORS['hover']}; color:{COLORS['bright']}; border-color:{COLORS['border']}; }}
+            QTabWidget::pane {{ border:1px solid {COLORS['border']}; background:{COLORS['bg']}; }}
+            QTabBar::tab {{ background:{COLORS['surface']}; color:{COLORS['secondary']}; padding:5px 10px; border:1px solid {COLORS['border']}; }}
+            QTabBar::tab:selected {{ color:{COLORS['bright']}; border-bottom:2px solid {COLORS['accent']}; }}
             QFrame#processRow {{ background:transparent; border-bottom:1px solid {COLORS['border']}; }}
             QFrame#processRow:hover {{ background:{COLORS['hover']}; }}
             QScrollArea {{ border:0; background:transparent; }}
@@ -610,10 +742,7 @@ class MonitorWindow(QMainWindow):
         footer.addWidget(self.settings_button)
         outer.addLayout(footer)
 
-        self.worker.snapshot.connect(self.on_snapshot)
-        self.worker.process_snapshot_ready.connect(self.on_process_snapshot)
-        self.worker.history_page_ready.connect(self.on_history_page)
-        self.worker.monitor_error.connect(self.on_error)
+        self._connect_worker_signals(self.worker)
         self._geometry_save_timer = QTimer(self)
         self._geometry_save_timer.setSingleShot(True)
         self._geometry_save_timer.setInterval(350)
@@ -625,9 +754,29 @@ class MonitorWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
+        self.main_tabs = QTabWidget()
+        self.main_tabs.setDocumentMode(True)
+        self.activity_page = QWidget()
+        activity_layout = QVBoxLayout(self.activity_page)
+        activity_layout.setContentsMargins(0, 0, 0, 0)
+        activity_layout.setSpacing(5)
+        self.activity_summary = QLabel("Starting universal process inventory…")
+        self.activity_summary.setObjectName("summary")
+        activity_layout.addWidget(self.activity_summary)
+        self.home_view = ExpandableProcessHome(self.activity_page)
+        self.home_view.processActivated.connect(self.show_process_details)
+        self.search_shortcut = QShortcut(QKeySequence.Find, self)
+        self.search_shortcut.activated.connect(self.home_view.search.setFocus)
+        activity_layout.addWidget(self.home_view, 1)
+        self.main_tabs.addTab(self.activity_page, "Activity")
+
+        self.python_page = QWidget()
+        python_layout = QVBoxLayout(self.python_page)
+        python_layout.setContentsMargins(0, 0, 0, 0)
+        python_layout.setSpacing(5)
         self.summary = QLabel("Starting monitor…")
         self.summary.setObjectName("summary")
-        layout.addWidget(self.summary)
+        python_layout.addWidget(self.summary)
 
         self.list_scroll = QScrollArea()
         self.list_scroll.setWidgetResizable(True)
@@ -639,7 +788,10 @@ class MonitorWindow(QMainWindow):
         self.rows_layout.setSpacing(1)
         self.rows_layout.setAlignment(Qt.AlignTop)
         self.list_scroll.setWidget(self.rows_widget)
-        layout.addWidget(self.list_scroll, 1)
+        python_layout.addWidget(self.list_scroll, 1)
+        self.main_tabs.addTab(self.python_page, "Python workloads")
+        self.main_tabs.currentChanged.connect(self._main_tab_changed)
+        layout.addWidget(self.main_tabs, 1)
         return page
 
     def _build_detail_page(self):
@@ -673,6 +825,50 @@ class MonitorWindow(QMainWindow):
         self.history_status = QLabel("History has not been loaded.")
         self.history_status.setObjectName("summary")
         layout.addWidget(self.history_status)
+        self.history_disclosure = QLabel(
+            "Local history only. Existing Python history continues as before. "
+            "Universal application and background process sessions are saved only when enabled in Settings. "
+            "Workspace labels may identify project names; full paths and redacted arguments "
+            "require separate opt-in. Environment variables are never collected."
+        )
+        self.history_disclosure.setObjectName("path")
+        self.history_disclosure.setWordWrap(True)
+        layout.addWidget(self.history_disclosure)
+        filters = QHBoxLayout()
+        filters.setSpacing(5)
+        self.history_category_filter = QComboBox()
+        self.history_category_filter.addItem("All categories", "")
+        for category in CATEGORIES:
+            self.history_category_filter.addItem(category, category)
+        self.history_category_filter.setToolTip("Filter history by process category")
+        filters.addWidget(self.history_category_filter, 1)
+        self.history_application_filter = QLineEdit()
+        self.history_application_filter.setPlaceholderText(
+            "Filter application or workspace"
+        )
+        self.history_application_filter.setClearButtonEnabled(True)
+        filters.addWidget(self.history_application_filter, 2)
+        self.history_time_filter = QComboBox()
+        self.history_time_filter.addItem("Any time", 0)
+        self.history_time_filter.addItem("Past 24 hours", 86400)
+        self.history_time_filter.addItem("Past 7 days", 7 * 86400)
+        self.history_time_filter.addItem("Past 30 days", 30 * 86400)
+        self.history_time_filter.setToolTip("Filter by first observation time")
+        filters.addWidget(self.history_time_filter, 1)
+        layout.addLayout(filters)
+        self.history_filter_timer = QTimer(self)
+        self.history_filter_timer.setSingleShot(True)
+        self.history_filter_timer.setInterval(300)
+        self.history_filter_timer.timeout.connect(self._history_filters_changed)
+        self.history_category_filter.currentIndexChanged.connect(
+            self._history_filters_changed
+        )
+        self.history_time_filter.currentIndexChanged.connect(
+            self._history_filters_changed
+        )
+        self.history_application_filter.textChanged.connect(
+            lambda _text: self.history_filter_timer.start()
+        )
         self.history_scroll = QScrollArea()
         self.history_scroll.setWidgetResizable(True)
         self.history_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -697,12 +893,79 @@ class MonitorWindow(QMainWindow):
         layout.addLayout(history_navigation)
         return page
 
+    def _worker_signal_slots(self):
+        return (
+            ("snapshot", self._receive_worker_snapshot),
+            ("process_snapshot_ready", self._receive_worker_process_snapshot),
+            ("history_page_ready", self._receive_worker_history_page),
+            ("monitor_error", self._receive_worker_error),
+            ("alert", self._receive_worker_alert),
+        )
+
+    def _connect_worker_signals(self, worker):
+        for signal_name, slot in self._worker_signal_slots():
+            getattr(worker, signal_name).connect(
+                slot, Qt.ConnectionType.QueuedConnection
+            )
+
+    def _disconnect_worker_signals(self, worker):
+        for signal_name, slot in self._worker_signal_slots():
+            try:
+                getattr(worker, signal_name).disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    @Slot(object, object)
+    def _receive_worker_snapshot(self, active, system):
+        if self.sender() is self.worker:
+            self.on_snapshot(active, system)
+
+    @Slot(object)
+    def _receive_worker_process_snapshot(self, snapshot):
+        if self.sender() is self.worker:
+            self.on_process_snapshot(snapshot)
+
+    @Slot(object)
+    def _receive_worker_history_page(self, page):
+        if self.sender() is self.worker:
+            self.on_history_page(page)
+
+    @Slot(str)
+    def _receive_worker_error(self, message):
+        if self.sender() is self.worker:
+            self.on_error(message)
+
+    @Slot(str, str)
+    def _receive_worker_alert(self, severity, message):
+        if self.sender() is self.worker:
+            self.alert_received.emit(severity, message)
+
     def attach_worker(self, worker: MonitorWorker):
+        in_flight_history = None
+        if self.history_loading:
+            in_flight_history = (
+                self.history_request_action,
+                self.history_request_cursor,
+            )
+            self.history_generation += 1
+            self.history_loading = False
+            self.history_retry = in_flight_history
+
+        self._disconnect_worker_signals(self.worker)
         self.worker = worker
-        worker.snapshot.connect(self.on_snapshot)
-        worker.process_snapshot_ready.connect(self.on_process_snapshot)
-        worker.history_page_ready.connect(self.on_history_page)
-        worker.monitor_error.connect(self.on_error)
+        self.process_source = getattr(worker, "process_source", None)
+        if self.process_source is None:
+            self.process_source = PsutilProcessSource()
+        self.latest_process_snapshot = None
+        self.home_view.source_model.reset_sequence()
+        if self._process_window is not None:
+            self._process_window.source_model.reset_sequence()
+        self._connect_worker_signals(worker)
+
+        if in_flight_history is not None:
+            action, cursor = in_flight_history
+            self.history_retry = None
+            self._request_history_page(cursor, action=action)
 
     def show_all_processes(self):
         if self._process_window is None:
@@ -714,9 +977,26 @@ class MonitorWindow(QMainWindow):
         self._process_window.activateWindow()
 
     def on_process_snapshot(self, snapshot: ProcessSnapshot):
+        if not self.home_view.apply_snapshot(snapshot):
+            return
         self.latest_process_snapshot = snapshot
+        self.activity_summary.setText(
+            f"{len(snapshot.items)} processes observed · "
+            f"{sum(bool(group.children) for group in self.home_view.source_model.categories)} categories active"
+        )
         if self._process_window is not None:
             self._process_window.apply_snapshot(snapshot)
+
+    def show_process_details(self, sample, application_identity):
+        ProcessOriginDialog(
+            sample,
+            self,
+            application_identity=application_identity,
+        ).exec()
+
+    def _main_tab_changed(self, index):
+        if self.main_tabs.widget(index) == self.python_page:
+            self._fill_rows()
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -738,7 +1018,10 @@ class MonitorWindow(QMainWindow):
         ram = fmt_memory(system.get("python_rss_mb"))
         self.summary.setText(f"{count} running  •  Workload CPU {cpu}  •  RAM {ram}")
         self._update_tooltip(count, cpu, ram)
-        if self.stack.currentWidget() == self.main_page:
+        if (
+            self.stack.currentWidget() == self.main_page
+            and self.main_tabs.currentWidget() == self.python_page
+        ):
             self._fill_rows()
 
     def _update_tooltip(self, count, cpu, ram):
@@ -778,8 +1061,18 @@ class MonitorWindow(QMainWindow):
         self.history_more_button.setEnabled(False)
         self.history_newer_button.setEnabled(False)
         self.history_more_button.setText("Loading…")
+        if action == "refresh":
+            age_seconds = int(self.history_time_filter.currentData() or 0)
+            self.history_filter_since = (
+                time.time() - age_seconds if age_seconds else None
+            )
         accepted = self.worker.request_history_page(
-            self.history_generation, cursor, self.HISTORY_PAGE_SIZE
+            self.history_generation,
+            cursor,
+            self.HISTORY_PAGE_SIZE,
+            category=self.history_category_filter.currentData() or None,
+            application=self.history_application_filter.text().strip() or None,
+            since=self.history_filter_since,
         )
         if accepted:
             self.history_request_action = action
@@ -835,9 +1128,11 @@ class MonitorWindow(QMainWindow):
         self.history_more_button.setEnabled(self.history_has_more)
         self.history_more_button.setText("Older runs")
         if not self.history_rows:
-            self.history_status.setText("No completed workload history yet.")
+            self.history_status.setText(
+                "No sessions match these filters. Enable universal history in Settings when needed."
+            )
         else:
-            status = f"Page {len(self.history_previous_cursors) + 1} · {len(self.history_rows)} runs shown"
+            status = f"Page {len(self.history_previous_cursors) + 1} · {len(self.history_rows)} sessions shown"
             if self.history_has_more:
                 status += " · older runs are available"
             self.history_status.setText(status)
@@ -888,7 +1183,7 @@ class MonitorWindow(QMainWindow):
         self.detail_layout.addWidget(row)
 
     def show_detail(self, original_row):
-        row = enrich_details(original_row)
+        row = enrich_details(original_row, self.process_source)
         self.detail_return_page = self.main_page
         self.back_detail.setText("‹  Back to workloads")
         self._clear_layout(self.detail_layout)
@@ -969,6 +1264,75 @@ class MonitorWindow(QMainWindow):
         self.detail_return_page = self.history_page
         self.back_detail.setText("‹  Back to history")
         self._clear_layout(self.detail_layout)
+        if row.get("runtime_kind", "python") != "python":
+            status = str(row.get("session_status") or "unavailable")
+            if row.get("observation_state") == "open":
+                status_text = (
+                    "Running; monitoring is active."
+                    if status == "running" else
+                    "The process is present, but its latest observation is uncertain."
+                    if status == "unavailable" else
+                    "Monitoring is interrupted; process exit is unknown."
+                )
+                duration = max(
+                    0.0,
+                    float(row.get("last_seen_at") or 0.0)
+                    - float(row.get("first_seen_at") or 0.0),
+                )
+                exit_text = "Not observed"
+            elif status == "observed_exit":
+                status_text = "A later complete inventory no longer contained this process; task outcome is unknown."
+                duration = row.get("duration_s")
+                exit_text = fmt_dt(row.get("observed_exit_at"))
+            elif status == "monitoring_interrupted":
+                status_text = "Monitoring stopped before process exit could be established."
+                duration = None
+                exit_text = "Unknown"
+            else:
+                status_text = "The observation ended without a reliable process-exit result."
+                duration = None
+                exit_text = "Unknown"
+            safe_arguments = row.get("launch_arguments_safe") or "Unavailable or not saved"
+            sample_count = int(row.get("sample_count") or 0)
+            resource_summary = (
+                "No resource samples have been recorded yet."
+                if sample_count <= 0 else
+                f"CPU average {fmt_value(row.get('avg_cpu_pct'), '%')} · "
+                f"peak {fmt_value(row.get('max_cpu_pct'), '%')} · "
+                f"RAM average {fmt_memory(row.get('avg_rss_mb'))} · "
+                f"peak {fmt_memory(row.get('max_rss_mb'))} · "
+                f"{sample_count} metric observations"
+            )
+            fields = [
+                ("Runtime", str(row.get("runtime_kind") or "development")),
+                ("Category", row.get("category") or "Unknown"),
+                ("Process", row.get("process_name") or "Unavailable"),
+                ("Identity", f"PID {row.get('pid')} · created {fmt_dt(row.get('created_at'))}"),
+                ("Parent identity", f"PID {row.get('ppid') or 'Unavailable'} · created {fmt_dt(row.get('parent_created_at'))}"),
+                ("First observed", fmt_dt(row.get("first_seen_at"))),
+                ("Last observed", fmt_dt(row.get("last_seen_at"))),
+                ("Observed duration", fmt_duration(duration)),
+                ("Exit observation", exit_text),
+                ("Session status", status_text),
+                ("Attribution", row.get("attribution_status") or "unavailable"),
+                ("Workspace label", row.get("workspace_label") or "Unavailable or ambiguous"),
+                ("Workspace path", row.get("workspace_path") or "Not saved"),
+                ("Executable path", row.get("exe") or "Not saved"),
+                ("Safe launch arguments", safe_arguments),
+                ("Resource summary", resource_summary),
+                (
+                    "Monitoring gaps",
+                    f"{row.get('interruption_count') or 0} interruption(s) · "
+                    f"{fmt_duration(row.get('monitoring_gap_s'))} known gap duration",
+                ),
+                ("Session note", row.get("end_reason") or "No end reason recorded"),
+            ]
+            for key, value in fields:
+                self._add_detail_field(key, value)
+            self.detail_layout.addStretch(1)
+            self.stack.setCurrentWidget(self.detail_page)
+            QTimer.singleShot(0, lambda: self.detail_scroll.verticalScrollBar().setValue(0))
+            return
         health = row.get("run_health") or {}
         metrics = health.get("metrics") or {}
         score = health.get("score")
@@ -1128,9 +1492,15 @@ class MonitorWindow(QMainWindow):
         self.history_more_button.setVisible(False)
         self._request_history_page(None, action="refresh")
 
+    def _history_filters_changed(self, *_args):
+        if self.stack.currentWidget() == self.history_page:
+            self.history_filter_timer.stop()
+            self.show_history()
+
     def show_main(self):
         self.stack.setCurrentWidget(self.main_page)
-        self._fill_rows()
+        if self.main_tabs.currentWidget() == self.python_page:
+            self._fill_rows()
 
     def on_error(self, message):
         self.monitor_error = str(message)
@@ -1258,15 +1628,22 @@ class MonitorWindow(QMainWindow):
 
 
 class PythonWatchApp:
-    def __init__(self, instance_guard=None, *, show_initially=False):
+    def __init__(
+        self,
+        instance_guard=None,
+        *,
+        show_initially=False,
+        process_source_factory=PsutilProcessSource,
+    ):
         self.guard = instance_guard
+        self.process_source_factory = process_source_factory
         self.app = QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
         self.app.setApplicationName(APP_NAME)
         self.icon = app_icon()
         self.app.setWindowIcon(self.icon)
         self.config = load_config()
-        self.worker = MonitorWorker()
+        self.worker = self._create_worker()
         self.window = MonitorWindow(self.worker, self.icon, self.config)
         self.window.settings_button.clicked.connect(self.show_settings)
 
@@ -1285,7 +1662,7 @@ class PythonWatchApp:
         self._add_action(menu, "Exit ProcOrbit", self.quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self.on_tray_activated)
-        self.worker.alert.connect(self.on_alert)
+        self.window.alert_received.connect(self.on_alert)
         self.tray.show()
 
         self.show_request_timer = QTimer(self.app)
@@ -1302,6 +1679,9 @@ class PythonWatchApp:
         action = QAction(title)
         action.triggered.connect(callback)
         menu.addAction(action)
+
+    def _create_worker(self):
+        return MonitorWorker(process_source=self.process_source_factory())
 
     def check_show_request(self):
         if self.guard and self.guard.show_requested():
@@ -1356,10 +1736,9 @@ class PythonWatchApp:
                 "The monitor has not stopped yet; no second worker was started.",
             )
             return
-        worker = MonitorWorker()
+        worker = self._create_worker()
         self.worker = worker
         self.window.attach_worker(worker)
-        worker.alert.connect(self.on_alert)
         worker.start()
         if was_visible:
             self.window.worker.set_visible(True)

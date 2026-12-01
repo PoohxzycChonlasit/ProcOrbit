@@ -22,10 +22,20 @@ snapshots stay in memory. The existing Python workload monitor and its local
 history remain part of the source; private Python metadata persistence is
 opt-in.
 
-Unit and Qt integration tests cover the collector-to-window update path using
-the Qt event loop and controlled child processes. These tests run with Qt's
-offscreen platform. Native desktop visual acceptance and an installer have not
-been verified or released.
+Focused tests cover process-source translation, worker replacement, and
+controlled snapshots reaching both Home and All Processes through Qt's event
+loop. Fixture-driven Qt checks use the offscreen platform; they do not prove
+native Windows rendering or desktop acceptance. The default-collector runtime
+integration is opt-in because it enumerates the host process table and starts
+a controlled child. Native desktop acceptance and an installer have not been
+verified or released.
+
+The Python implementation is now a frozen behavioral reference while a
+separate Rust-first foundation is developed. The current Rust candidate has a
+core library and a deterministic Tauri fixture application; it reads no live
+processes and is not an accepted replacement or release. Tauri 2 and SolidJS
+remain conditional production candidates pending native resource and
+accessibility validation.
 
 The following capabilities are **planned** and are not implemented product
 features:
@@ -41,24 +51,53 @@ features:
 
 ## Development and licensing
 
-The repository is public and the application source is under active
-development. No project license has been selected, so source availability does
-not grant permission to reuse, modify, or redistribute ProcOrbit. It is not yet
-a licensed open-source software release.
-
-Runtime dependencies are declared in `requirements.txt` and are not bundled in
-this repository. Source publication is separate from binary distribution;
-Qt/PySide6 notices and redistribution requirements must be reviewed before a
-binary package or installer is created.
+First-party source and project assets are licensed under the MIT License; see
+[LICENSE](LICENSE). That license does not grant rights to third-party
+components or artwork. Runtime dependencies are declared in `requirements.txt`
+and are not bundled in this repository. Source licensing is separate from
+binary distribution; Qt/PySide6 notices and redistribution requirements must
+be reviewed before a binary package or installer is created.
 
 ## Development checks
 
-Run the tests from an environment that already has the declared dependencies:
+Run the tests from an environment that already has the declared dependencies.
+This PowerShell example sets an isolated profile before Python imports any
+application modules; the generated profile is left under `%TEMP%` for
+inspection or cleanup after the command exits.
 
 ```powershell
-$env:QT_QPA_PLATFORM = "offscreen"
-python -B -m unittest discover -s tests -v
+$names = @("LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "USERPROFILE", "HOME", "QT_QPA_PLATFORM")
+$previous = @{}
+foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
+try {
+    $profileRoot = Join-Path $env:TEMP ("ProcOrbit-tests-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $profileRoot | Out-Null
+    $env:LOCALAPPDATA = Join-Path $profileRoot "LocalAppData"
+    $env:APPDATA = Join-Path $profileRoot "RoamingAppData"
+    $env:TEMP = Join-Path $profileRoot "Temp"
+    $env:TMP = $env:TEMP
+    $env:USERPROFILE = Join-Path $profileRoot "UserProfile"
+    $env:HOME = Join-Path $profileRoot "Home"
+    @($env:LOCALAPPDATA, $env:APPDATA, $env:TEMP, $env:USERPROFILE, $env:HOME) |
+        ForEach-Object { New-Item -ItemType Directory -Path $_ | Out-Null }
+    $env:QT_QPA_PLATFORM = "offscreen"
+    python -B -m unittest discover -s tests -v
+    if ($LASTEXITCODE -ne 0) { throw "The test suite exited with code $LASTEXITCODE" }
+} finally {
+    foreach ($name in $names) {
+        [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+    }
+}
 ```
 
-The tests use an isolated temporary ProcOrbit runtime. The interactive
-application uses the current Windows user's local application data directory.
+Tests that exercise application runtime state must establish a disposable
+profile before importing application modules: configuration paths are resolved
+and directories are created during import. The command above temporarily
+redirects `LOCALAPPDATA`, `APPDATA`, `TEMP`, `TMP`, `USERPROFILE`, and `HOME`
+and restores their prior PowerShell values after the test process exits. The opt-in
+collector integration remains a separate Windows verification gate. The
+interactive application uses the current Windows user's local application
+data directory.
+
+See [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md)
+for repository guidance and the current runtime/testability boundaries.

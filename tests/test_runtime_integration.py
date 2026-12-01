@@ -74,13 +74,41 @@ class _RecordingProcessWindow(ProcessWindow):
         )
 
 
+@unittest.skipUnless(
+    os.environ.get("PROC_ORBIT_RUN_DEFAULT_COLLECTOR_INTEGRATION") == "1",
+    "default collector enumerates host processes; run only in an isolated Windows environment",
+)
 class RuntimeIntegrationTests(unittest.TestCase):
     def test_worker_signal_updates_live_process_window(self):
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenMutexW.argtypes = (
+                ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p
+            )
+            kernel32.OpenMutexW.restype = ctypes.c_void_p
+            handle = kernel32.OpenMutexW(
+                0x00100000, False, "Local\\ProcOrbit.Instance"
+            )
+            if handle:
+                kernel32.CloseHandle(handle)
+                self.skipTest(
+                    "a ProcOrbit instance is active; avoiding controlled-process interference"
+                )
+            mutex_error = ctypes.get_last_error()
+            if mutex_error != 2:
+                self.skipTest(
+                    f"mutex preflight was inconclusive (Windows error {mutex_error})"
+                )
+
         app = QApplication.instance() or QApplication([])
         previous_quit_policy = app.quitOnLastWindowClosed()
         app.setQuitOnLastWindowClosed(False)
 
-        with tempfile.TemporaryDirectory(prefix="procorbit-m004b-") as runtime_root:
+        with tempfile.TemporaryDirectory(
+            prefix=".test-runtime-procorbit-", dir=ROOT
+        ) as runtime_root:
             runtime_root = Path(runtime_root)
             isolated_app_dir = runtime_root / "ProcOrbit"
             isolated_app_dir.mkdir(parents=True)

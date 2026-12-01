@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+import uuid
 from ctypes import wintypes
 
 
@@ -17,6 +18,20 @@ class SingleInstanceGuard:
         self.mutex_handle = None
         self.event_handle = None
         self.is_primary = False
+        self._mutex_name = self.MUTEX_NAME
+        self._event_name = self.EVENT_NAME
+        self._signal_existing_on_collision = True
+
+    @classmethod
+    def _for_verification(cls, token: uuid.UUID) -> SingleInstanceGuard:
+        if not isinstance(token, uuid.UUID) or token.version != 4:
+            raise ValueError("Verification instance token must be a UUID4")
+        guard = cls()
+        suffix = token.hex
+        guard._mutex_name = f"Local\\ProcOrbit.Verify.{suffix}.Instance"
+        guard._event_name = f"Local\\ProcOrbit.Verify.{suffix}.Show"
+        guard._signal_existing_on_collision = False
+        return guard
 
     def acquire(self) -> bool:
         if os.name != "nt":
@@ -47,18 +62,19 @@ class SingleInstanceGuard:
         self._kernel32.ReleaseMutex.restype = wintypes.BOOL
 
         ctypes.set_last_error(0)
-        handle = self._kernel32.CreateMutexW(None, True, self.MUTEX_NAME)
+        handle = self._kernel32.CreateMutexW(None, True, self._mutex_name)
         error = ctypes.get_last_error()
         if not handle:
             raise OSError(error, "Could not create ProcOrbit instance mutex")
         if error == 183:  # ERROR_ALREADY_EXISTS
             self._kernel32.CloseHandle(handle)
-            self._signal_existing()
+            if self._signal_existing_on_collision:
+                self._signal_existing()
             return False
 
         self.mutex_handle = handle
         self.event_handle = self._kernel32.CreateEventW(
-            None, False, False, self.EVENT_NAME
+            None, False, False, self._event_name
         )
         if not self.event_handle:
             error = ctypes.get_last_error()
@@ -68,12 +84,12 @@ class SingleInstanceGuard:
         return True
 
     def _signal_existing(self) -> None:
-        event = self._kernel32.OpenEventW(0x0002, False, self.EVENT_NAME)
+        event = self._kernel32.OpenEventW(0x0002, False, self._event_name)
         if not event:
             # The first instance may still be creating its event.
             for _ in range(5):
                 time.sleep(0.04)
-                event = self._kernel32.OpenEventW(0x0002, False, self.EVENT_NAME)
+                event = self._kernel32.OpenEventW(0x0002, False, self._event_name)
                 if event:
                     break
         if event:

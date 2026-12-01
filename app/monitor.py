@@ -19,11 +19,18 @@ from config import DB_PATH, HEARTBEAT_DIR, load_config
 from health_score import score_run_health
 from process_inventory import (
     ProcessInventory,
-    ProcessMeasurements,
     ProcessRecord as InventoryProcessRecord,
 )
 from process_privacy import history_metadata
+from process_origin import redact_arguments
+from process_source import (
+    ProcessAccess,
+    ProcessRecord,
+    ProcessSource,
+    PsutilProcessSource,
+)
 from storage import Storage
+from workload_history import WorkloadHistoryTracker
 
 
 SEVERITY_ORDER = {"HEALTHY": 0, "WATCH": 1, "HIGH": 2, "CRITICAL": 3}
@@ -33,13 +40,6 @@ Identity = tuple[int, float | None]
 
 def worst(a: str, b: str) -> str:
     return a if SEVERITY_ORDER.get(a, 0) >= SEVERITY_ORDER.get(b, 0) else b
-
-
-def safe_call(fn, default=None):
-    try:
-        return fn()
-    except (psutil.Error, OSError, ProcessLookupError):
-        return default
 
 
 def read_field(fn) -> tuple[Any, str | None]:
@@ -119,19 +119,8 @@ def normalize_cmdline(argv: list[str] | None) -> str | None:
 
 
 @dataclass
-class ProcessRecord:
-    proc: psutil.Process
-    pid: int
-    ppid: int | None
-    name: str
-    created_at: float | None
-    readings: ProcessMeasurements | None = None
-    sample_metrics: bool = True
-
-
-@dataclass
 class ProcState:
-    proc: psutil.Process
+    proc: ProcessAccess
     key: Identity
     session_id: int | None
     meta: dict[str, Any]
@@ -154,14 +143,18 @@ class ProcState:
 
 
 class MonitorWorker(QThread):
+    HISTORY_CLEANUP_INTERVAL_SEC = 24 * 60 * 60
     snapshot = Signal(object, object)
     process_snapshot_ready = Signal(object)
     history_page_ready = Signal(object)
     alert = Signal(str, str)
     monitor_error = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, process_source: ProcessSource | None = None):
         super().__init__(parent)
+        self.process_source = (
+            process_source if process_source is not None else PsutilProcessSource()
+        )
         self._stop_requested = False
         self._paused = False
         self._visible = False
@@ -177,11 +170,19 @@ class MonitorWorker(QThread):
         self._history_requests: queue.Queue = queue.Queue(maxsize=4)
         self._self_pid = os.getpid()
         self._self_script_path = self._resolve_self_script()
-        self._self_launcher_identities = self._find_self_launchers()
+        self._self_launcher_identities = self.process_source.launcher_identities(
+            self._self_pid,
+            self._self_script_path,
+            self.cfg["watch_python_names"],
+            script_info,
+        )
         self._process_inventory = ProcessInventory(cpu_count=self.cpu_count)
         self._universal_sample_tick = 0
         self._enumeration_complete = True
         self._enumeration_permission_denied = 0
+        self._workload_history = WorkloadHistoryTracker(
+            write_interval_sec=float(self.cfg.get("db_sample_interval_sec", 10.0))
+        )
         HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
 
     def stop(self):
@@ -198,9 +199,15 @@ class MonitorWorker(QThread):
         generation: int,
         cursor: tuple[float, int] | None,
         limit: int = 50,
+        *,
+        category: str | None = None,
+        application: str | None = None,
+        since: float | None = None,
     ) -> bool:
         try:
-            self._history_requests.put_nowait((generation, cursor, limit))
+            self._history_requests.put_nowait(
+                (generation, cursor, limit, category, application, since)
+            )
             return True
         except queue.Full:
             return False
@@ -208,12 +215,20 @@ class MonitorWorker(QThread):
     def _serve_history_requests(self, storage) -> None:
         while True:
             try:
-                generation, cursor, limit = self._history_requests.get_nowait()
+                generation, cursor, limit, category, application, since = (
+                    self._history_requests.get_nowait()
+                )
             except queue.Empty:
                 return
             try:
                 page = (
-                    storage.history_page(cursor=cursor, limit=limit)
+                    storage.history_page(
+                        cursor=cursor,
+                        limit=limit,
+                        category=category,
+                        application=application,
+                        since=since,
+                    )
                     if storage is not None else
                     {
                         "rows": [], "has_more": False, "next_cursor": None,
@@ -241,6 +256,33 @@ class MonitorWorker(QThread):
             self.monitor_error.emit(f"SQLite {method}: {type(exc).__name__}: {exc}")
             return default
 
+    def _cleanup_retention(self, storage) -> None:
+        try:
+            sample_days = int(self.cfg.get("sample_retention_days", 7))
+        except (TypeError, ValueError):
+            sample_days = 7
+        try:
+            history_days = int(self.cfg.get("history_retention_days", 90))
+        except (TypeError, ValueError):
+            history_days = 90
+        try:
+            max_closed_sessions = int(
+                self.cfg.get("history_max_closed_sessions", 10000)
+            )
+        except (TypeError, ValueError):
+            max_closed_sessions = 10000
+        self._db_call(
+            storage,
+            "cleanup_samples",
+            max(1, min(90, sample_days)),
+        )
+        self._db_call(
+            storage,
+            "cleanup_history",
+            max(1, min(365, history_days)),
+            max_closed_sessions=max(100, min(100000, max_closed_sessions)),
+        )
+
     def _load_pending(self, storage) -> None:
         rows = self._db_call(storage, "open_sessions", default=[])
         self._pending_by_key.clear()
@@ -259,6 +301,7 @@ class MonitorWorker(QThread):
 
     def run(self):
         storage = None
+        next_retention_cleanup = 0.0
         try:
             psutil.cpu_percent(None)
             while not self._stop_requested:
@@ -266,16 +309,25 @@ class MonitorWorker(QThread):
                     try:
                         storage = Storage(DB_PATH)
                         self._load_pending(storage)
-                        self._db_call(
-                            storage,
-                            "cleanup_samples",
-                            int(self.cfg["sample_retention_days"]),
+                        self._workload_history.restore(storage)
+                        self._cleanup_retention(storage)
+                        next_retention_cleanup = (
+                            time.monotonic() + self.HISTORY_CLEANUP_INTERVAL_SEC
                         )
                     except (sqlite3.Error, OSError) as exc:
                         self.monitor_error.emit(
                             f"SQLite startup: {type(exc).__name__}: {exc}"
                         )
                         storage = None
+
+                if (
+                    storage is not None
+                    and time.monotonic() >= next_retention_cleanup
+                ):
+                    self._cleanup_retention(storage)
+                    next_retention_cleanup = (
+                        time.monotonic() + self.HISTORY_CLEANUP_INTERVAL_SEC
+                    )
 
                 if not self._paused:
                     try:
@@ -296,6 +348,12 @@ class MonitorWorker(QThread):
             # exact PID + creation-time reconciliation on the next launch.
             now = time.time()
             if storage is not None:
+                try:
+                    self._workload_history.shutdown(storage, now=now)
+                except (sqlite3.Error, OSError) as exc:
+                    self.monitor_error.emit(
+                        f"SQLite workload history shutdown: {type(exc).__name__}: {exc}"
+                    )
                 for state in list(self.states.values()):
                     self._persist_summary(storage, state, now)
                 try:
@@ -320,167 +378,21 @@ class MonitorWorker(QThread):
         except (OSError, ValueError):
             return None
 
-    def _find_self_launchers(self) -> dict[int, float]:
-        """Skip Python shim parents that are executing this same script."""
-        if not self._self_script_path:
-            return {}
-        expected = os.path.normcase(self._self_script_path)
-        launchers: dict[int, float] = {}
-        visited = {self._self_pid}
-        current = safe_call(lambda: psutil.Process(self._self_pid), None)
-        while current is not None:
-            parent = safe_call(current.parent, None)
-            if parent is None or parent.pid in visited:
-                break
-            visited.add(parent.pid)
-            name = safe_call(parent.name, None)
-            if not self._watch_name(name):
-                break
-            created_at = safe_call(parent.create_time, None)
-            argv = safe_call(parent.cmdline, None)
-            cwd = safe_call(parent.cwd, None)
-            _label, script_path, _module, _project = script_info(
-                argv, name or "python", cwd
-            )
-            if (
-                created_at is None
-                or not script_path
-                or os.path.normcase(script_path) != expected
-            ):
-                break
-            launchers[parent.pid] = float(created_at)
-            current = parent
-        return launchers
-
     def _process_snapshot(
         self,
         *,
         include_internal: bool = False,
         sample_metrics: bool = True,
     ) -> dict[int, ProcessRecord]:
-        records: dict[int, ProcessRecord] = {}
-        complete = True
-        permission_denied = 0
-        denied_value = object()
-        attributes = ["pid", "ppid", "name", "create_time"]
-        if include_internal and sample_metrics:
-            # Process.as_dict reads these inside psutil's oneshot context,
-            # avoiding separate Windows process-handle queries later.
-            attributes.extend(["cpu_times", "memory_info"])
-        try:
-            processes = psutil.process_iter(
-                attrs=attributes, ad_value=denied_value
-            )
-            for proc in processes:
-                try:
-                    info = proc.info
-                except psutil.AccessDenied:
-                    complete = False
-                    permission_denied += 1
-                    continue
-                except (psutil.NoSuchProcess, psutil.ZombieProcess):
-                    complete = False
-                    continue
-                except (psutil.Error, OSError, AttributeError, TypeError):
-                    complete = False
-                    continue
-                try:
-                    denied_fields = {
-                        key for key in attributes
-                        if info.get(key) is denied_value
-                    }
-                    permission_denied += len(denied_fields)
-                    info = {
-                        key: (None if value is denied_value else value)
-                        for key, value in info.items()
-                    }
-                    pid = int(info.get("pid") or proc.pid)
-                    if not include_internal and pid == self._self_pid:
-                        continue
-                    raw_name = info.get("name")
-                    if raw_name is None and "name" not in denied_fields:
-                        raw_name = safe_call(proc.name, None)
-                    name = str(raw_name) if raw_name else "Unknown process"
-                    ppid = info.get("ppid")
-                    try:
-                        ppid = int(ppid) if ppid is not None else None
-                    except (TypeError, ValueError):
-                        ppid = None
-                    created = info.get("create_time")
-                    try:
-                        created = float(created) if created is not None else None
-                    except (TypeError, ValueError):
-                        created = None
-                    if created is None and "create_time" not in denied_fields:
-                        value = safe_call(proc.create_time, None)
-                        try:
-                            created = float(value) if value is not None else None
-                        except (TypeError, ValueError):
-                            created = None
-                    readings = None
-                    if include_internal and sample_metrics:
-                        cpu_times = info.get("cpu_times")
-                        cpu_status = None
-                        cpu_total = None
-                        if "cpu_times" in denied_fields:
-                            cpu_status = "Access denied"
-                        elif cpu_times is not None:
-                            try:
-                                cpu_total = float(cpu_times.user) + float(cpu_times.system)
-                            except (AttributeError, TypeError, ValueError):
-                                cpu_status = "Unavailable"
-                        else:
-                            cpu_status = "Unavailable"
-
-                        memory = info.get("memory_info")
-                        memory_status = None
-                        memory_rss = None
-                        if "memory_info" in denied_fields:
-                            memory_status = "Access denied"
-                        elif memory is not None:
-                            try:
-                                memory_rss = int(memory.rss)
-                            except (AttributeError, TypeError, ValueError):
-                                memory_status = "Unavailable"
-                        else:
-                            memory_status = "Unavailable"
-                        readings = ProcessMeasurements(
-                            cpu_total_sec=cpu_total,
-                            cpu_status=cpu_status,
-                            memory_rss_bytes=memory_rss,
-                            memory_status=memory_status,
-                        )
-                    launcher_created = self._self_launcher_identities.get(pid)
-                    if (
-                        not include_internal
-                        and launcher_created is not None
-                        and created is not None
-                        and abs(launcher_created - created) <= 0.01
-                    ):
-                        continue
-                    records[pid] = ProcessRecord(
-                        proc, pid, ppid, name, created, readings, sample_metrics
-                    )
-                except (psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
-                    complete = False
-                    continue
-                except (TypeError, ValueError, AttributeError):
-                    complete = False
-                    continue
-                except Exception:
-                    # Preserve the monitor loop when a process exposes an
-                    # unexpected metadata failure; absence stays uncertain.
-                    complete = False
-                    continue
-        except psutil.AccessDenied:
-            complete = False
-            permission_denied += 1
-        except (psutil.Error, OSError, TypeError):
-            complete = False
-
-        self._enumeration_complete = complete
-        self._enumeration_permission_denied = permission_denied
-        return records
+        scan = self.process_source.scan(
+            include_internal=include_internal,
+            sample_metrics=sample_metrics,
+            self_pid=self._self_pid,
+            launcher_identities=self._self_launcher_identities,
+        )
+        self._enumeration_complete = scan.complete
+        self._enumeration_permission_denied = scan.permission_denied
+        return dict(scan.records)
 
     def _children_map(
         self, records: dict[int, ProcessRecord]
@@ -587,7 +499,8 @@ class MonitorWorker(QThread):
             "cmdline": None,
             "exe": None,
         }
-        command = normalize_cmdline(argv)
+        safe_argv, _redacted = redact_arguments(argv)
+        command = normalize_cmdline(list(safe_argv) if safe_argv is not None else argv)
         if command is None:
             command = cmd_error or "Unavailable"
         executable = exe or exe_error or "Unavailable"
@@ -835,6 +748,7 @@ class MonitorWorker(QThread):
             include_internal=True,
             sample_metrics=sample_metrics,
         )
+        process_snapshot = None
         try:
             inventory_records = {
                 pid: InventoryProcessRecord(
@@ -1058,6 +972,24 @@ class MonitorWorker(QThread):
             ),
             reverse=True,
         )
+        if process_snapshot is not None and storage is not None:
+            self._workload_history.write_interval_sec = max(
+                1.0, float(self.cfg.get("db_sample_interval_sec", 10.0))
+            )
+            try:
+                self._workload_history.update(
+                    storage,
+                    process_snapshot,
+                    enabled=bool(self.cfg.get("workload_history_enabled", False)),
+                    include_details=bool(
+                        self.cfg.get("persist_workload_origin_details", False)
+                    ),
+                    now=now,
+                )
+            except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+                self.monitor_error.emit(
+                    f"SQLite workload history: {type(exc).__name__}: {exc}"
+                )
         self.snapshot.emit(active_rows, system)
         for severity, message in notify_events:
             self.alert.emit(severity, message)
@@ -1100,7 +1032,7 @@ class MonitorWorker(QThread):
                     continue
 
                 try:
-                    actual_created = psutil.Process(pid).create_time()
+                    actual_created = self.process_source.lookup(pid).create_time()
                 except psutil.NoSuchProcess:
                     continue
                 except (psutil.AccessDenied, psutil.Error, OSError, ProcessLookupError):
@@ -1389,7 +1321,7 @@ class MonitorWorker(QThread):
                 # A different creation time proves that the old PID identity ended.
                 continue
             try:
-                actual_created = psutil.Process(pid).create_time()
+                actual_created = self.process_source.lookup(pid).create_time()
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, psutil.Error, OSError, ProcessLookupError):

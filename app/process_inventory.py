@@ -8,6 +8,7 @@ import psutil
 
 from process_classifier import classify_process
 from process_identity import ProcessIdentity
+from process_origin import ProcessOrigin, ProcessOriginInspector
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,7 @@ class ProcessSample:
     cpu_status: str | None = None
     memory_status: str | None = None
     executable_status: str | None = None
+    origin: ProcessOrigin | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +71,9 @@ class ProcessSnapshot:
     complete: bool
     permission_denied: int = 0
     ended_during_sampling: int = 0
+    origin_permission_denied: int = 0
+    origin_inspections: int = 0
+    origin_inspection_ms: float = 0.0
 
 
 class ProcessInventory:
@@ -78,7 +83,12 @@ class ProcessInventory:
     EXECUTABLE_LOOKUPS_PER_SNAPSHOT = 40
     CPU_BASELINE_MAX_AGE_SEC = 30.0
 
-    def __init__(self, *, cpu_count: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        cpu_count: int | None = None,
+        origin_lookups_per_snapshot: int = ProcessOriginInspector.LOOKUPS_PER_SNAPSHOT,
+    ) -> None:
         self.cpu_count = max(1, int(cpu_count or psutil.cpu_count(logical=True) or 1))
         self._sequence = 0
         self._cpu_baselines: dict[ProcessIdentity, tuple[float, float]] = {}
@@ -88,6 +98,9 @@ class ProcessInventory:
         self._unverified_executable_attempts: dict[int, float] = {}
         self._executable_cursor_pid = -1
         self._metric_cache: dict[ProcessIdentity, _CachedMetrics] = {}
+        self._origin_inspector = ProcessOriginInspector(
+            lookups_per_snapshot=origin_lookups_per_snapshot
+        )
 
     def collect(
         self,
@@ -131,6 +144,13 @@ class ProcessInventory:
         vanished_identities: set[ProcessIdentity] = set()
         executable_lookups = 0
         last_executable_pid = None
+        origin_selected = self._origin_inspector.select(
+            records,
+            now=mono_now,
+        )
+        origin_inspections = 0
+        origin_inspection_ms = 0.0
+        origin_permission_denied = 0
 
         ordered_records = sorted(records.values(), key=lambda item: item.pid)
         cursor_index = next(
@@ -179,7 +199,46 @@ class ProcessInventory:
                 continue
 
             classification = classify_process(record.name, executable)
+            origin = None
+            if self._origin_inspector.is_candidate(record):
+                if identity in origin_selected:
+                    origin_started = time.perf_counter()
+                    origin = self._origin_inspector.inspect(
+                        record,
+                        records,
+                        executable=executable,
+                        executable_status=exe_status,
+                        sampled_at=wall_now,
+                        monotonic_at=mono_now,
+                    )
+                    origin_inspections += 1
+                    origin_permission_denied += sum(
+                        status == "Access denied"
+                        for status in (
+                            origin.working_directory_status,
+                            origin.launch_arguments_status,
+                        )
+                    )
+                    origin_inspection_ms += (
+                        time.perf_counter() - origin_started
+                    ) * 1000.0
+                else:
+                    origin = self._origin_inspector.cached_or_pending(
+                        identity,
+                        now=mono_now,
+                    )
             parent = records.get(record.ppid) if record.ppid is not None else None
+            if (
+                parent is not None
+                and (
+                    identity.created_at is None
+                    or parent.identity.created_at is None
+                    or parent.identity.created_at > identity.created_at
+                )
+            ):
+                # PID alone cannot prove a parent link if either creation time
+                # is unavailable, or the candidate parent started after child.
+                parent = None
             uptime = (
                 max(0.0, wall_now - identity.created_at)
                 if identity.verified else None
@@ -227,6 +286,7 @@ class ProcessInventory:
                 cpu_status=cpu_status,
                 memory_status=memory_status,
                 executable_status=exe_status,
+                origin=origin,
             ))
 
         if last_executable_pid is not None:
@@ -234,6 +294,11 @@ class ProcessInventory:
         items.sort(key=lambda item: item.identity.pid)
 
         retained = current_identities - vanished_identities
+        self._origin_inspector.retain(
+            retained,
+            now=mono_now,
+            complete=complete,
+        )
         if complete:
             self._cpu_baselines = {
                 identity: baseline
@@ -258,6 +323,9 @@ class ProcessInventory:
             complete=complete,
             permission_denied=permission_denied,
             ended_during_sampling=ended,
+            origin_permission_denied=origin_permission_denied,
+            origin_inspections=origin_inspections,
+            origin_inspection_ms=origin_inspection_ms,
         )
 
     def _cpu(

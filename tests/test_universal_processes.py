@@ -3,6 +3,10 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import gc
+import statistics
+import time
+import tracemalloc
 import unittest
 from collections import namedtuple
 from pathlib import Path
@@ -15,13 +19,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(APP))
 
 import psutil  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QEventLoop, QTimer, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from process_classifier import (  # noqa: E402
     BROWSERS,
+    DEVELOPMENT,
+    DESKTOP,
+    GAMES,
     JAVASCRIPT,
     PYTHON,
+    SYSTEM,
     UNKNOWN,
     classify_process,
 )
@@ -109,6 +117,45 @@ def sample(
     )
 
 
+class FakeClock:
+    """A deterministic wall and monotonic clock for process scenarios."""
+
+    def __init__(self, wall=1000.0, monotonic=10.0):
+        self.wall = float(wall)
+        self.monotonic = float(monotonic)
+
+    def advance(self, seconds=1.0):
+        self.wall += seconds
+        self.monotonic += seconds
+
+
+class FakeProcessProvider:
+    """Small mutable process table used by deterministic lifecycle tests."""
+
+    def __init__(self, clock=None):
+        self.clock = clock or FakeClock()
+        self.records = {}
+
+    def start(self, pid, *, name="sample.exe", ppid=None, created=None, proc=None):
+        if created is None:
+            created = self.clock.wall
+        self.records[pid] = record(
+            pid=pid, name=name, created=created, ppid=ppid, proc=proc
+        )
+
+    def stop(self, pid):
+        return self.records.pop(pid, None)
+
+    def snapshot(self, inventory, *, complete=True):
+        self.clock.advance()
+        return inventory.collect(
+            dict(self.records),
+            sampled_at=self.clock.wall,
+            monotonic_at=self.clock.monotonic,
+            enumeration_complete=complete,
+        )
+
+
 class ProcessIdentityTests(unittest.TestCase):
     def test_creation_time_distinguishes_pid_reuse(self):
         first = ProcessIdentity(100, 10.0)
@@ -124,6 +171,12 @@ class ProcessIdentityTests(unittest.TestCase):
 
 
 class ProcessInventoryTests(unittest.TestCase):
+    def test_zero_visible_processes_produce_empty_complete_snapshot(self):
+        provider = FakeProcessProvider()
+        result = provider.snapshot(ProcessInventory())
+        self.assertEqual(result.items, ())
+        self.assertTrue(result.complete)
+
     def test_process_creation_then_second_sample_has_cpu_rate(self):
         proc = FakeProcess(cpu=2.0)
         inventory = ProcessInventory(cpu_count=2)
@@ -255,13 +308,83 @@ class ProcessInventoryTests(unittest.TestCase):
         self.assertEqual(third.items[0].cpu_sampled_at, 101)
         self.assertEqual(third.items[0].memory_sampled_at, 101)
 
+    def test_parent_exit_then_pid_reuse_does_not_fabricate_parent_identity(self):
+        provider = FakeProcessProvider()
+        inventory = ProcessInventory()
+        provider.start(100, name="python.exe", created=900.0)
+        provider.start(101, name="node.exe", created=950.0, ppid=100)
+
+        initial = provider.snapshot(inventory)
+        child = next(item for item in initial.items if item.identity.pid == 101)
+        self.assertEqual(child.parent_name, "python.exe")
+
+        provider.stop(100)
+        after_parent_exit = provider.snapshot(inventory)
+        child = next(item for item in after_parent_exit.items if item.identity.pid == 101)
+        self.assertEqual(child.parent_pid, 100)
+        self.assertIsNone(child.parent_name)
+
+        # Reusing the parent PID for a process created after the child must not
+        # attach that unrelated process to the child's historical parent PID.
+        provider.start(100, name="notepad.exe")
+        after_pid_reuse = provider.snapshot(inventory)
+        child = next(item for item in after_pid_reuse.items if item.identity.pid == 101)
+        self.assertIsNone(child.parent_name)
+
+    def test_parent_name_requires_both_creation_times(self):
+        for parent_created, child_created in ((100.0, None), (None, 90.0)):
+            with self.subTest(parent_created=parent_created, child_created=child_created):
+                result = ProcessInventory().collect(
+                    {
+                        10: record(
+                            pid=10,
+                            name="parent.exe",
+                            created=parent_created,
+                        ),
+                        20: record(
+                            pid=20,
+                            name="child.exe",
+                            created=child_created,
+                            ppid=10,
+                        ),
+                    },
+                    sampled_at=200,
+                    monotonic_at=1,
+                )
+                child = next(item for item in result.items if item.identity.pid == 20)
+                self.assertEqual(child.parent_pid, 10)
+                self.assertIsNone(child.parent_name)
+
+    def test_rapid_creation_termination_and_pid_reuse_has_no_duplicate_rows(self):
+        provider = FakeProcessProvider()
+        inventory = ProcessInventory()
+        previous_identity = None
+        for _ in range(20):
+            provider.start(500, name="worker.exe")
+            created = provider.snapshot(inventory)
+            self.assertEqual(len(created.items), 1)
+            identity = created.items[0].identity
+            self.assertTrue(identity.verified)
+            if previous_identity is not None:
+                self.assertNotEqual(identity, previous_identity)
+            previous_identity = identity
+
+            provider.stop(500)
+            terminated = provider.snapshot(inventory)
+            self.assertTrue(terminated.complete)
+            self.assertEqual(terminated.items, ())
+
 
 class ProcessClassificationTests(unittest.TestCase):
     def test_known_categories_have_explanations(self):
         cases = (
             ("python.exe", PYTHON),
             ("node.exe", JAVASCRIPT),
+            ("java.exe", DEVELOPMENT),
             ("chrome.exe", BROWSERS),
+            ("steam.exe", GAMES),
+            ("notepad.exe", DESKTOP),
+            ("svchost.exe", SYSTEM),
         )
         for name, expected in cases:
             with self.subTest(name=name):
@@ -376,8 +499,220 @@ class ProcessModelTests(unittest.TestCase):
         self.assertEqual(window.proxy_model.rowCount(), 1)
         window.close()
 
+    def test_empty_window_accepts_empty_snapshot(self):
+        window = ProcessWindow()
+        self.assertEqual(window.source_model.rowCount(), 0)
+        self.assertIn("Waiting for first", window.status.text())
+        window.apply_snapshot(
+            ProcessSnapshot((), sampled_at=1000, sequence=1, complete=True)
+        )
+        self.assertEqual(window.source_model.rowCount(), 0)
+        self.assertIn("0 observed processes", window.status.text())
+        window.close()
+
+    def test_incremental_updates_do_not_duplicate_or_retain_stale_rows(self):
+        first = self.snapshot(1, [sample(10), sample(20)])
+        self.model.apply_snapshot(first)
+        second = self.snapshot(
+            2,
+            [sample(10, cpu=3.0), sample(20), sample(30)],
+        )
+        self.assertTrue(self.model.apply_snapshot(second))
+        self.assertEqual(self.model.rowCount(), 3)
+        identities = [
+            self.model.sample_at(row).identity
+            for row in range(self.model.rowCount())
+        ]
+        self.assertEqual(len(set(identities)), 3)
+        self.assertFalse(self.model.apply_snapshot(second))
+        self.assertEqual(self.model.rowCount(), 3)
+
+
+class DeterministicSimulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_100_500_1000_process_snapshots_keep_event_loop_responsive(self):
+        window = ProcessWindow()
+        window.show()
+        clock = FakeClock()
+        inventory = ProcessInventory(cpu_count=4)
+        records = {
+            pid: record(
+                pid=pid,
+                name=f"simulated-{pid}.exe",
+                created=clock.wall - 100,
+            )
+            for pid in range(1, 1001)
+        }
+        records_by_size = {
+            size: {pid: records[pid] for pid in range(1, size + 1)}
+            for size in (100, 500, 1000)
+        }
+        workload = (100, 500, 1000) * 3
+        collect_ms = {size: [] for size in (100, 500, 1000)}
+        apply_ms = {size: [] for size in (100, 500, 1000)}
+        heartbeat_at = []
+        active_size = [None]
+        row_count_errors = []
+        heartbeat = QTimer()
+        heartbeat.setInterval(2)
+        heartbeat.timeout.connect(
+            lambda: heartbeat_at.append((time.perf_counter(), active_size[0]))
+        )
+        loop = QEventLoop()
+        step_index = 0
+
+        def apply_next():
+            nonlocal step_index
+            if step_index >= len(workload):
+                active_size[0] = None
+                QTimer.singleShot(25, loop.quit)
+                return
+            size = workload[step_index]
+            active_size[0] = size
+            clock.advance(0.25)
+            collect_started = time.perf_counter()
+            snapshot = inventory.collect(
+                records_by_size[size],
+                sampled_at=clock.wall,
+                monotonic_at=clock.monotonic,
+            )
+            collect_ms[size].append((time.perf_counter() - collect_started) * 1000)
+            apply_started = time.perf_counter()
+            window.apply_snapshot(snapshot)
+            apply_ms[size].append((time.perf_counter() - apply_started) * 1000)
+            if window.source_model.rowCount() != size:
+                row_count_errors.append(
+                    (size, window.source_model.rowCount())
+                )
+            step_index += 1
+            QTimer.singleShot(5, apply_next)
+
+        heartbeat.start()
+        QTimer.singleShot(0, apply_next)
+        try:
+            loop.exec()
+        finally:
+            heartbeat.stop()
+            window.close()
+
+        self.assertEqual(window.source_model.rowCount(), 1000)
+        self.assertEqual(row_count_errors, [])
+        final_ids = [
+            window.source_model.sample_at(row).identity.pid
+            for row in range(window.source_model.rowCount())
+        ]
+        self.assertEqual(len(final_ids), len(set(final_ids)))
+        self.assertGreaterEqual(len(heartbeat_at), 3)
+        event_gaps = [
+            (right[0] - left[0], left[1], right[1])
+            for left, right in zip(heartbeat_at, heartbeat_at[1:])
+        ]
+        max_event_gap_sec, gap_before_size, gap_after_size = max(event_gaps)
+        max_event_gap_ms = max_event_gap_sec * 1000
+        self.assertLess(max_event_gap_ms, 250.0)
+
+        summaries = []
+        for size in (100, 500, 1000):
+            collect_median = statistics.median(collect_ms[size])
+            collect_max = max(collect_ms[size])
+            apply_median = statistics.median(apply_ms[size])
+            apply_max = max(apply_ms[size])
+            self.assertLess(collect_max, 5000.0)
+            self.assertLess(apply_max, 5000.0)
+            summaries.append(
+                f"{size}:collect={collect_median:.2f}/{collect_max:.2f}ms"
+                f",model={apply_median:.2f}/{apply_max:.2f}ms"
+            )
+        print(
+            "SYNTHETIC_QT_METRICS "
+            f"updates={' ; '.join(summaries)} "
+            f"heartbeat_ticks={len(heartbeat_at)} "
+            f"max_event_gap_ms={max_event_gap_ms:.2f} "
+            f"gap_sizes={gap_before_size}->{gap_after_size}"
+        )
+
+    def test_repeated_1000_process_snapshots_have_bounded_retained_memory(self):
+        clock = FakeClock()
+        inventory = ProcessInventory(cpu_count=4)
+        records = {
+            pid: record(pid=pid, name=f"simulated-{pid}.exe", created=clock.wall - 10)
+            for pid in range(1, 1001)
+        }
+        for _ in range(25):
+            clock.advance(0.1)
+            snapshot = inventory.collect(
+                records,
+                sampled_at=clock.wall,
+                monotonic_at=clock.monotonic,
+            )
+            self.assertEqual(len(snapshot.items), 1000)
+        del snapshot
+        gc.collect()
+
+        tracemalloc.start()
+        before, _ = tracemalloc.get_traced_memory()
+        try:
+            for _ in range(30):
+                clock.advance(0.1)
+                snapshot = inventory.collect(
+                    records,
+                    sampled_at=clock.wall,
+                    monotonic_at=clock.monotonic,
+                )
+                self.assertEqual(len(snapshot.items), 1000)
+            del snapshot
+            gc.collect()
+            retained, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        retained_growth = max(0, retained - before)
+        self.assertLess(retained_growth, 4 * 1024 * 1024)
+        print(
+            "SYNTHETIC_MEMORY_METRICS "
+            f"processes=1000 repeated_snapshots=30 "
+            f"retained_growth_kib={retained_growth / 1024:.1f} "
+            f"peak_kib={peak / 1024:.1f}"
+        )
+
 
 class ProcessPrivacyTests(unittest.TestCase):
+    def test_origin_preview_redacts_command_line_and_never_reads_environment(self):
+        sentinel = "SIMULATED_SECRET_SENTINEL"
+
+        class SecretBearingProcess(FakeProcess):
+            def __init__(self):
+                super().__init__()
+                self.sensitive_reads = []
+
+            def cmdline(self):
+                self.sensitive_reads.append("cmdline")
+                return ["python.exe", f"--api-key={sentinel}"]
+
+            def environ(self):
+                self.sensitive_reads.append("environ")
+                return {"PRIVATE_TOKEN": sentinel}
+
+        proc = SecretBearingProcess()
+        result = ProcessInventory().collect(
+            {77: record(pid=77, name="python.exe", proc=proc)},
+            sampled_at=200,
+            monotonic_at=1,
+        )
+        self.assertEqual(proc.sensitive_reads, ["cmdline"])
+        self.assertNotIn(sentinel, repr(result))
+        origin = result.items[0].origin
+        self.assertIsNotNone(origin)
+        self.assertTrue(
+            any("<redacted>" in argument for argument in origin.launch_arguments)
+        )
+        self.assertIsNone(origin.working_directory)
+        fields = ProcessSample.__dataclass_fields__
+        self.assertNotIn("environ", fields)
+
     def test_sensitive_history_metadata_is_opt_in(self):
         metadata = {
             "pid": 12,
@@ -402,7 +737,9 @@ class ProcessPrivacyTests(unittest.TestCase):
 
         from storage import Storage
 
-        with tempfile.TemporaryDirectory(prefix="procorbit-private-history-") as isolated:
+        with tempfile.TemporaryDirectory(
+            prefix=".test-runtime-private-history-", dir=ROOT
+        ) as isolated:
             storage = Storage(Path(isolated) / "history.db")
             try:
                 session_id = storage.create_session({
@@ -425,7 +762,9 @@ class ProcessPrivacyTests(unittest.TestCase):
 
 class WorkspaceIsolationTests(unittest.TestCase):
     def test_proc_orbit_uses_separate_runtime_and_mutex_names(self):
-        with tempfile.TemporaryDirectory(prefix="procorbit-isolation-") as isolated:
+        with tempfile.TemporaryDirectory(
+            prefix=".test-runtime-isolation-", dir=ROOT
+        ) as isolated:
             with patch.dict(os.environ, {"LOCALAPPDATA": isolated}):
                 import config
                 from instance import SingleInstanceGuard

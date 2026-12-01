@@ -1,0 +1,228 @@
+# ProcOrbit Architecture and Verification Boundaries
+
+ProcOrbit is a Windows-first Qt desktop process monitor. This note records the
+small set of module boundaries and invariants needed to change and verify the
+current application safely.
+
+## Runtime path
+
+1. `app/main.py` acquires `SingleInstanceGuard` before importing the Qt UI.
+   The production mutex and show event retain stable names; a secondary
+   production launch may signal the primary window.
+2. `PythonWatchApp` in `app/ui.py` builds the Qt application, `MonitorWindow`,
+   tray actions, and a `MonitorWorker`. Its worker factory is reused by
+   `restart_monitor`, which stops and waits for the old thread before attaching
+   and starting a replacement.
+3. `MonitorWorker` scans on its `QThread`. It emits the universal process
+   snapshot and the existing Python workload/history signals.
+4. `ProcessInventory` in `app/process_inventory.py` assigns PID plus creation
+   time identities, computes snapshot semantics and metrics, and delegates
+   origin inspection to the existing origin modules.
+5. `MonitorWindow` routes accepted snapshots to the Home model and, when open,
+   the All Processes model. Queued worker slots reject events from a detached
+   worker; each model rejects duplicate or out-of-order snapshot sequences.
+
+## Process-source boundary
+
+`ProcessSource` in `app/process_source.py` owns process enumeration, launcher
+ancestry, and PID lookup. `PsutilProcessSource` is the production adapter and
+preserves the existing collection semantics. `MonitorWorker` and UI detail
+enrichment use the injected source for per-process access. Aggregate host CPU
+and memory sampling remains separate.
+
+Controlled fixtures return `ProcessScan` and `ProcessRecord` values through
+the same worker, inventory, signals, and Qt models as production. They can
+exercise process appearance, disappearance, identity, partial scans and
+denied fields without enumerating unrelated host processes or constructing
+`psutil.Process` objects. Adapter-specific mocked tests cover the production
+psutil translation separately. Fixture coverage does not prove behavior of
+the Windows collector against every real process or permission state.
+
+## Instance ownership
+
+The production guard's secondary-launch behavior must remain intact. The
+internal `_for_verification(UUID4)` factory derives a per-run Local namespace
+for both the mutex and show event. If that private mutex already exists, a
+verification launch refuses ownership without opening or signaling the event.
+The random namespace is a verification isolation seam, not proof that a
+launched process is primary; native verification must observe the acquired
+guard and tie the window to that process.
+
+## Data and privacy
+
+- `app/config.py` resolves configuration, the SQLite history database, and
+  heartbeat paths under `%LOCALAPPDATA%\ProcOrbit` and creates directories
+  when imported.
+- Startup shortcut writes resolve under the `%APPDATA%` Startup folder and
+  occur only through the explicit settings action.
+- Universal process snapshots are in memory. Detailed Python metadata and
+  broader workload history remain opt-in according to the existing defaults.
+- Tests that import configuration must set isolated profile environment
+  variables before import. Tests must not inspect or restore user history or
+  settings.
+
+## Verification levels
+
+- Focused unit tests cover adapter translation, namespace behavior, process
+  identity, and restart ordering.
+- Offscreen Qt integration can verify that controlled worker snapshots reach
+  both process views and that queued signals are delivered safely. It does not
+  establish Windows compositor, tray, native process-collector, or desktop
+  acceptance.
+- `tests/test_runtime_integration.py` exercises the default collector and a
+  controlled child. It is explicitly gated because it reads the host process
+  table. Keep this distinct from fixture-based testing.
+- Native acceptance requires an existing safe disposable Windows session,
+  isolated profile, private instance names, primary-instance evidence, both
+  views, two restarts, fresh snapshots, clean quit, and relaunch. Do not create
+  a new session or infrastructure to manufacture a pass.
+
+## Rust-first controlled-fixture foundation
+
+The Rust candidate is a separate implementation path; the Python modules above
+remain the frozen behavioral reference. Do not add unrelated features to the
+Python implementation or remove it as part of the foundation slice.
+
+The smallest current package structure has one library at
+`crates/procorbit-core` and one desktop app at `apps/desktop`. The core library
+owns process identity, typed metric values, snapshot sequencing, and the
+in-memory process state. It has no Tauri or frontend dependency. The desktop
+app owns the deterministic fixture source, the Tauri command boundary, and
+presentation. The frontend owns its filter text and other view-only state.
+
+The process identity is PID plus optional Unix start time in milliseconds. A
+missing start time remains explicitly unverified; a changed start time for the
+same PID replaces the prior process row. The `ProcessSource` boundary provides
+raw cumulative CPU-time counters with an explicit counter unit, monotonic clock
+domain and timestamp, logical-CPU normalization basis, and separate wall-clock
+sample time. The Rust core derives host-normalized CPU percentage as `100 ×
+CPU-time delta ÷ monotonic elapsed time ÷ logical CPU count`; wall time is not
+used to calculate the rate. CPU measurements require advancing samples for the
+same verified process lifetime, counter unit, clock domain, and normalization
+basis. `ProcessState` owns one bounded baseline per retained lifetime. First
+samples, unverified lifetimes, counter resets, invalid intervals, changed
+clock/unit/basis, and gaps over 30 seconds produce unknown CPU values until a
+fresh baseline supports a new measurement. A non-advancing timestamp does not
+replace the last valid same-domain baseline.
+
+CPU group subtotals combine only measurements with the same complete monotonic
+window and normalization basis. Each bucket reports how many observed group
+members contributed; unknown values, incompatible windows, partial scans, or
+unresolved membership keep coverage incomplete. Wall-clock sample times remain
+on the metrics and are reported separately from monotonic windows.
+
+Parent evidence distinguishes unknown, no parent, PID-only, exact lifetime
+identity, and a temporally validated candidate. A PID match may produce a
+candidate only when an observed parent lifetime and strict creation-time order
+support it. A candidate is not exact evidence and does not establish verified
+ancestry or resource attribution. Exact parent links require observed matching
+lifetime identities, strict start-time order, and an acyclic relationship;
+stale, mismatched, ambiguous, later-starting, or cyclic links are rejected.
+
+RSS, private working set, and private commit are separate optional byte metrics.
+RSS is not summed because shared pages make that sum an invalid estimate of
+unique physical memory. Private-memory aggregation reports a known subtotal,
+member coverage, unknown statuses, and the timestamp range of measured
+contributors; unknown values are not treated as zero. The controlled fixture
+supplies private-memory values only when explicitly present in its input. No
+Rust platform collector is implemented; the fixture does not validate native
+collection, WebView behavior, runtime isolation, or desktop acceptance.
+Unknown metrics carry a reason and no value; measured zero remains numeric
+zero. Unknown observations may preserve their wall-clock attempt time. The Rust
+core treats a future-dated value as unknown age; the desktop fixture currently
+clamps negative age to zero for display and can label it “Sampled now.”
+
+The application assigns increasing snapshot sequences and the state accepts
+only newer raw scans. Raw `ProcessObservation`/`ProcessScan` inputs are distinct
+from reconciled `ProcessSample`/`ProcessSnapshot` outputs; retained rows cannot
+be replayed as fresh observations or advance CPU baselines. A partial scan
+retains unseen rows for one partial omission. A second consecutive partial
+omission expires the retained row without claiming process exit; a complete
+scan removes unseen rows. A missing process is therefore not treated as
+terminated unless the scan is complete. The frozen Python reference and
+`tests/test_universal_processes.py` remain behavioral comparators for existing
+identity, unknown-value, partial-scan, stale-time, and sequence behavior; they
+do not establish the Rust-specific counter-window or private-memory semantics.
+
+The desktop candidate exposes only `get_process_snapshot`, registered both in
+the Tauri handler and the generated app-command manifest. Its capability names
+only the `main` window and that command; the command also checks the window
+label. The fixture app has no shell, filesystem, remote-content, or process
+mutation plugin. Its local assets use a restrictive content security policy.
+Tauri documents that registered commands otherwise apply across windows and
+provides `AppManifest::commands` and capabilities for explicit restriction
+([capabilities and command permissions](https://v2.tauri.app/security/capabilities/),
+[frontend commands](https://v2.tauri.app/develop/calling-rust/),
+[content security policy](https://v2.tauri.app/security/csp/)).
+
+This fixture UI uses dependency-free HTML, CSS, and JavaScript. SolidJS was not
+present in the local package cache and was not installed. Tauri 2 and SolidJS
+remain production candidates only; native resource measurements must include
+WebView subprocesses, and keyboard and screen-reader behavior still need
+native validation under separate authority. Tauri uses the operating system's
+WebView rather than bundling one ([Tauri security model](https://v2.tauri.app/security/)).
+
+The observed local toolchain is Rust/Cargo 1.98.0 with the
+`x86_64-pc-windows-msvc` target; Visual Studio 2022 Build Tools and Windows SDK
+10.0.26100 are installed. The selected Tauri and Serde versions are pinned in
+the desktop manifest and must resolve offline; no dependency installation is
+part of this slice. First-party source and assets for which the project has
+rights are licensed under MIT; third-party crates and assets remain subject to
+their own license terms. No third-party dependency source is vendored in this
+source repository. Source licensing does not clear binary redistribution:
+target-specific notice review, packaging, signing, native acceptance, and
+redistribution remain separate release constraints. Gate A remains unaccepted,
+Gate B remains NOT RUN, and publication remains HOLD.
+
+### Verification runtime ownership and lifecycle
+
+The Rust desktop executable is verification-only and requires exactly the
+`--verify-instance <canonical lowercase UUID v4> --profile-root <path>`
+arguments. The supplied profile root must already exist on a local disk, be a
+trusted disposable location, and remain controlled by the verification owner
+for the full run. The executable checks that it is absolute, normalized, local,
+and free of reparse points, but these checks cannot prevent a trusted parent
+from being replaced concurrently. The executable does not inspect account
+settings or create the supplied root. It creates and
+owns only `Local\ProcOrbit.RustFixture.Verify.<UUID>.Instance`; it never opens
+the Python production mutex or its show event. A duplicate verification token
+fails before the fixture monitor or Tauri runtime starts. The guard stays on
+the main thread for the full Tauri event loop and releases after
+`App::run_return` returns.
+
+The configured `main` window is not auto-created. Startup validates the
+supplied profile root, rejects relative, traversing, remote, or reparse-point
+paths, and creates a previously unused `verification/<UUID>` directory under
+that root. Existing per-run paths and setup errors fail closed.
+The explicit WebView data directory is assigned before the window is built;
+the directory is retained after normal shutdown or startup failure and is not
+cleaned by the application. Tauri owns the window/WebView lifecycle; the Rust
+fixture starts no background collector thread and does not terminate child or
+unrelated processes.
+
+Top-level navigation is allowed only to the Tauri asset origin
+`http://tauri.localhost` without credentials or a port. New-window requests
+are denied. The existing restrictive CSP and read-only command allowlist remain
+in force. Deterministic tests cover argument validation, distinct private
+namespaces, fresh profile creation and reuse rejection, unsafe paths, and URL
+allow/deny decisions. These checks do not prove that native WebView2 honors the
+assigned directory, that the mutex is observed across processes, or that
+native UI and shutdown behavior are correct; those remain runtime qualification
+requirements.
+
+## Native runtime qualification plan
+
+Run this only after separate authority and availability of a safe disposable
+Windows session. Record the OS, application build, and WebView2 runtime versions.
+For fixed cold-start and warmed-idle intervals, measure startup time, CPU, and
+both working set and private bytes across the full application process group,
+including WebView subprocesses. Repeat the controlled run and report the raw
+observations and spread. Agree resource budgets before treating any measurement
+as a pass or fail; no thresholds are set by this fixture slice.
+
+Exercise the desktop with keyboard-only navigation and a Windows screen reader.
+Check focus order and visibility, accessible names and values, and announcements
+for unknown metrics, stale samples, reload progress, and reload failure. Record
+accessibility findings separately from resource measurements. This plan does
+not authorize native launch or host process enumeration, and neither
+qualification has been run.

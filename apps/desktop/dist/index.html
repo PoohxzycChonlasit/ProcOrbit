@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ProcOrbit controlled fixture</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="page-header">
+        <p class="eyebrow">ProcOrbit · controlled fixture</p>
+        <h1>Process snapshot</h1>
+        <p class="intro">Synthetic records for validating the Rust data path. No live process data is read.</p>
+      </header>
+
+      <section class="snapshot-panel" aria-labelledby="snapshot-heading">
+        <div class="panel-heading">
+          <div>
+            <h2 id="snapshot-heading">Observed processes</h2>
+            <p id="snapshot-status" role="status" aria-live="polite">Loading controlled fixture…</p>
+          </div>
+          <button id="reload-button" type="button">Reload snapshot</button>
+        </div>
+
+        <div class="toolbar">
+          <label for="process-filter">Filter processes</label>
+          <input id="process-filter" type="search" autocomplete="off" />
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Controlled process snapshot</caption>
+            <thead>
+              <tr>
+                <th scope="col">Process</th>
+                <th scope="col">PID</th>
+                <th scope="col">CPU</th>
+                <th scope="col">Memory</th>
+              </tr>
+            </thead>
+            <tbody id="process-rows"></tbody>
+          </table>
+          <p id="empty-state" class="empty-state" hidden>No processes match this filter.</p>
+        </div>
+      </section>
+      <p class="footnote">Fixture values are synthetic. This screen is not a production monitor.</p>
+    </main>
+  </body>
+</html>

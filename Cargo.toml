@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/procorbit-core", "apps/desktop"]
+resolver = "3"

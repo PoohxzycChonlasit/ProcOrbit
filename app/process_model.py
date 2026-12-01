@@ -21,6 +21,7 @@ HEADERS = (
     "Uptime",
     "Parent",
     "Executable",
+    "Workspace origin",
 )
 
 _SORT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -68,6 +69,20 @@ def _display(sample: ProcessSample, column: int) -> str:
         if sample.executable_status:
             return sample.executable_status
         return "Unavailable"
+    if column == 8:
+        if sample.origin is None:
+            return "—"
+        workspace = sample.origin.workspace
+        if workspace.path:
+            suffix = " · refreshing" if sample.origin.refresh_pending else ""
+            return workspace.path + suffix
+        if workspace.state == "pending":
+            return "Inspecting…"
+        if workspace.state == "ambiguous":
+            return "Ambiguous origin"
+        if workspace.state == "unavailable":
+            return "Unavailable"
+        return workspace.state.title()
     return ""
 
 
@@ -83,6 +98,14 @@ def _sort_value(sample: ProcessSample, column: int):
         value = numeric[column]
         # Unknown metrics sort below known values in ascending order.
         return (value is not None, value if value is not None else -1)
+    if column == 8:
+        if sample.origin is None:
+            return (False, "")
+        workspace = sample.origin.workspace
+        return (
+            workspace.path is not None,
+            (workspace.path or workspace.state).casefold(),
+        )
     return _display(sample, column).casefold()
 
 
@@ -95,6 +118,10 @@ class ProcessTableModel(QAbstractTableModel):
         self._row_by_identity = {}
         self._sequence = 0
         self._snapshot_at: float | None = None
+
+    def reset_sequence(self) -> None:
+        """Allow a replacement inventory source to restart at sequence one."""
+        self._sequence = 0
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._items)
@@ -138,6 +165,19 @@ class ProcessTableModel(QAbstractTableModel):
                     return f"Last memory sample {age:.0f} seconds ago."
             if column == 7 and sample.executable_status:
                 return sample.executable_status
+            if column == 8 and sample.origin is not None:
+                origin = sample.origin
+                workspace = origin.workspace
+                details = [
+                    f"Workspace: {workspace.reason}",
+                    f"Working directory: {origin.working_directory_status or 'Observed'}",
+                    f"Launch arguments: {origin.launch_arguments_status or 'Unavailable'}",
+                    f"Parent: {origin.parent_status}",
+                ]
+                details.extend(workspace.evidence)
+                if origin.refresh_pending:
+                    details.append("Cached origin evidence is waiting for refresh.")
+                return "\n".join(details)
         if role == Qt.ItemDataRole.TextAlignmentRole and column in {1, 3, 4, 5}:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
@@ -223,6 +263,8 @@ class ProcessTableModel(QAbstractTableModel):
                     or old.executable_status != sample.executable_status
                 ):
                     changed_columns.append(7)
+                if old.origin != sample.origin:
+                    changed_columns.append(8)
                 self._items[row] = sample
                 for column in changed_columns:
                     changed_by_column.setdefault(column, []).append(row)
@@ -304,7 +346,7 @@ class ProcessFilterProxyModel(QSortFilterProxyModel):
             self.sort(self.sortColumn(), self.sortOrder())
 
     def _source_data_changed(self, top_left, bottom_right, _roles):
-        text_columns = {0, 2, 6, 7}
+        text_columns = {0, 2, 6, 7, 8}
         if top_left.column() <= self.sortColumn() <= bottom_right.column():
             self._queue_sort()
         if (
@@ -337,6 +379,18 @@ class ProcessFilterProxyModel(QSortFilterProxyModel):
             sample.parent_name or "",
             str(sample.parent_pid or ""),
             sample.executable or "",
+            (
+                sample.origin.workspace.path
+                if sample.origin and sample.origin.workspace.path else ""
+            ),
+            (
+                sample.origin.working_directory
+                if sample.origin and sample.origin.working_directory else ""
+            ),
+            (
+                " ".join(sample.origin.launch_arguments or ())
+                if sample.origin else ""
+            ),
             sample.category_reason,
         )
         needle = self._search
