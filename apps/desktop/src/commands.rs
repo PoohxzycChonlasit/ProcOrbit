@@ -19,8 +19,10 @@ pub(crate) struct SnapshotResponse {
 #[serde(rename_all = "camelCase")]
 struct ProcessResponse {
     pid: u32,
+    started_at_filetime_ticks: Option<String>,
     started_at_unix_ms: Option<u64>,
     identity_verified: bool,
+    observed_in_snapshot: bool,
     name: Option<String>,
     cpu: MetricResponse<f64>,
     memory_rss: MetricResponse<u64>,
@@ -43,19 +45,28 @@ impl SnapshotResponse {
             processes: snapshot
                 .processes()
                 .iter()
-                .map(ProcessResponse::from_sample)
+                .map(|sample| {
+                    ProcessResponse::from_sample(
+                        sample,
+                        snapshot.was_observed(sample.identity().pid()),
+                    )
+                })
                 .collect(),
         }
     }
 }
 
 impl ProcessResponse {
-    fn from_sample(sample: &procorbit_core::ProcessSample) -> Self {
+    fn from_sample(sample: &procorbit_core::ProcessSample, observed_in_snapshot: bool) -> Self {
         let identity = sample.identity();
         Self {
             pid: identity.pid(),
+            started_at_filetime_ticks: identity
+                .started_at_filetime_ticks()
+                .map(|ticks| ticks.to_string()),
             started_at_unix_ms: identity.started_at_unix_ms(),
             identity_verified: identity.is_verified(),
+            observed_in_snapshot,
             name: sample.name().map(str::to_owned),
             cpu: cpu_response(sample.cpu()),
             memory_rss: memory_response(sample.memory_rss()),
@@ -104,7 +115,7 @@ pub(crate) fn get_process_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{allows_fixture_snapshot, cpu_response};
+    use super::{SnapshotResponse, allows_fixture_snapshot, cpu_response};
     use crate::fixture::initialized_monitor;
     use procorbit_core::{Metric, MetricStatus};
 
@@ -132,5 +143,40 @@ mod tests {
         assert_eq!(measured.value, Some(17.5));
         assert_eq!(measured.status, None);
         assert_eq!(measured.sampled_at_unix_ms, Some(15_000));
+    }
+
+    #[test]
+    fn ipc_preserves_exact_identity_and_row_and_metric_freshness_separately() {
+        let monitor = initialized_monitor().unwrap();
+        let snapshot = monitor.state().snapshot().unwrap();
+        let payload = serde_json::to_value(SnapshotResponse::from_snapshot(snapshot)).unwrap();
+        let processes = payload["processes"].as_array().unwrap();
+        let retained = processes
+            .iter()
+            .find(|process| process["pid"] == 4_300)
+            .unwrap();
+        let observed = processes
+            .iter()
+            .find(|process| process["pid"] == 4_200)
+            .unwrap();
+
+        assert_eq!(retained["startedAtFiletimeTicks"], "133485408000000002");
+        assert_eq!(retained["startedAtUnixMs"], 1_704_067_200_000_u64);
+        assert_eq!(retained["observedInSnapshot"], false);
+        assert_eq!(retained["memoryRss"]["value"], 0);
+        assert_eq!(retained["memoryRss"]["sampledAtUnixMs"], 10_000);
+
+        assert_eq!(observed["observedInSnapshot"], true);
+        assert_eq!(observed["memoryRss"]["value"], serde_json::Value::Null);
+        assert_eq!(observed["memoryRss"]["status"], "Access denied");
+        assert_eq!(observed["memoryRss"]["sampledAtUnixMs"], 15_001);
+
+        let restored_ticks = retained["startedAtFiletimeTicks"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(restored_ticks, 133_485_408_000_000_002);
+        assert!(restored_ticks > (1_u64 << 53));
     }
 }

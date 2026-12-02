@@ -6,6 +6,9 @@ use procorbit_core::{
     ProcessScan, ProcessSource,
 };
 
+const EDITOR_FILETIME_START_TICKS: u64 = 133_485_408_000_000_001;
+const WORKER_FILETIME_START_TICKS: u64 = 133_485_408_000_000_002;
+
 pub(crate) struct FixtureProcessSource {
     scans: VecDeque<ProcessScan>,
 }
@@ -28,7 +31,7 @@ impl FixtureProcessSource {
             true,
             vec![
                 ProcessObservation::new(
-                    ProcessIdentity::new(4_200, Some(8_000)),
+                    ProcessIdentity::from_filetime_ticks(4_200, Some(EDITOR_FILETIME_START_TICKS)),
                     Some("Fixture Editor".to_owned()),
                     Metric::measured(
                         CpuCounterSample::new(
@@ -42,7 +45,7 @@ impl FixtureProcessSource {
                     Metric::measured(MemoryBytes::new(58_720_256), 10_000),
                 ),
                 ProcessObservation::new(
-                    ProcessIdentity::new(4_300, Some(9_000)),
+                    ProcessIdentity::from_filetime_ticks(4_300, Some(WORKER_FILETIME_START_TICKS)),
                     Some("Fixture Worker".to_owned()),
                     Metric::measured(
                         CpuCounterSample::new(
@@ -62,7 +65,7 @@ impl FixtureProcessSource {
             15_000,
             false,
             vec![ProcessObservation::new(
-                ProcessIdentity::new(4_200, Some(8_000)),
+                ProcessIdentity::from_filetime_ticks(4_200, Some(EDITOR_FILETIME_START_TICKS)),
                 Some("Fixture Editor".to_owned()),
                 Metric::measured(
                     CpuCounterSample::new(
@@ -73,7 +76,7 @@ impl FixtureProcessSource {
                     ),
                     15_000,
                 ),
-                Metric::unknown(MetricStatus::AccessDenied),
+                Metric::unknown_at(MetricStatus::AccessDenied, 15_001),
             )],
         )
         .expect("fixture PIDs are unique");

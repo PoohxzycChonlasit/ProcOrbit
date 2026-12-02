@@ -7,6 +7,8 @@ use procorbit_core::{
     ProcessObservation, ProcessScan, ProcessSource,
 };
 
+// These small FILETIME values are synthetic ordering tokens, not OS readings.
+
 struct FixtureSource(VecDeque<ProcessScan>);
 
 impl ProcessSource for FixtureSource {
@@ -19,13 +21,13 @@ impl ProcessSource for FixtureSource {
 
 fn process(
     pid: u32,
-    started_at: Option<u64>,
+    started_at_filetime_ticks: Option<u64>,
     name: &str,
     cpu: Metric<CpuCounterSample>,
     memory: Metric<MemoryBytes>,
 ) -> ProcessObservation {
     ProcessObservation::new(
-        ProcessIdentity::new(pid, started_at),
+        ProcessIdentity::from_filetime_ticks(pid, started_at_filetime_ticks),
         Some(name.to_owned()),
         cpu,
         memory,
@@ -116,7 +118,10 @@ fn fixture_pipeline_preserves_identity_unknowns_partial_rows_and_sample_age() {
         .iter()
         .find(|item| item.identity().pid() == 10)
         .unwrap();
-    assert_eq!(restarted.identity().started_at_unix_ms(), Some(2_000));
+    assert_eq!(
+        restarted.identity().started_at_filetime_ticks(),
+        Some(2_000)
+    );
     assert_eq!(restarted.name(), Some("editor-restarted.exe"));
     assert_eq!(
         restarted.cpu().status(),
@@ -154,12 +159,12 @@ fn fixture_pipeline_preserves_identity_unknowns_partial_rows_and_sample_age() {
 
 #[test]
 fn pid_without_creation_time_is_explicitly_unverified() {
-    let identity = ProcessIdentity::new(42, None);
+    let identity = ProcessIdentity::from_filetime_ticks(42, None);
     assert!(!identity.is_verified());
     assert_eq!(identity.started_at_unix_ms(), None);
     assert_ne!(
-        ProcessIdentity::new(42, Some(1_000)),
-        ProcessIdentity::new(42, Some(2_000))
+        ProcessIdentity::from_filetime_ticks(42, Some(1_000)),
+        ProcessIdentity::from_filetime_ticks(42, Some(2_000))
     );
 }
 

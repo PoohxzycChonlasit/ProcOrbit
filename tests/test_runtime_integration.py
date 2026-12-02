@@ -7,7 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
+from queue import Queue
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 
@@ -17,7 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(APP))
 
 import psutil  # noqa: E402
-from PySide6.QtCore import QEventLoop, QTimer, Qt, Slot  # noqa: E402
+from PySide6.QtCore import QObject, QEventLoop, QThread, QTimer, Qt, Slot  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from process_classifier import BROWSERS, PYTHON  # noqa: E402
@@ -46,26 +48,68 @@ def _wait_until(predicate, timeout_sec: float) -> bool:
     return predicate()
 
 
+def _is_current_gui_thread(gui_thread: QThread) -> bool:
+    return QThread.currentThread() == gui_thread
+
+
 def _run_event_loop_for(duration_sec: float) -> None:
     loop = QEventLoop()
     QTimer.singleShot(max(1, int(duration_sec * 1000)), loop.quit)
     loop.exec()
 
 
+class _ThreadContextProbe(QThread):
+    def __init__(self, gui_thread, receiver_thread, results):
+        super().__init__()
+        self._gui_thread = gui_thread
+        self._receiver_thread = receiver_thread
+        self._results = results
+
+    def run(self):
+        self._results.put(
+            (
+                self._gui_thread == self._receiver_thread,
+                _is_current_gui_thread(self._gui_thread),
+            )
+        )
+
+
+class GuiThreadOracleTests(unittest.TestCase):
+    def test_execution_thread_oracle_rejects_worker_context(self):
+        app = QApplication.instance() or QApplication([])
+        gui_thread = app.thread()
+        receiver = QObject()
+        results = Queue()
+        probe = _ThreadContextProbe(gui_thread, receiver.thread(), results)
+
+        probe.start()
+        self.assertTrue(probe.wait(5000), "thread-context probe did not finish")
+        affinity_check, execution_check = results.get(timeout=1)
+
+        self.assertTrue(affinity_check, "the old affinity comparison is a false positive")
+        self.assertFalse(execution_check, "the callback is executing on the worker thread")
+
+
 class _RecordingProcessWindow(ProcessWindow):
     def __init__(self):
         super().__init__()
+        self._gui_thread = QThread.currentThread()
+        self._wrong_thread_callback = Event()
         self.snapshots = []
         self.model_apply_ms = []
         self.sample_to_model_ms = []
-        self.delivered_on_gui_thread = True
+
+    @property
+    def delivered_on_gui_thread(self):
+        return not self._wrong_thread_callback.is_set()
 
     @Slot(object)
     def apply_snapshot(self, snapshot):
+        if not _is_current_gui_thread(self._gui_thread):
+            self._wrong_thread_callback.set()
+            return
+
         started = time.perf_counter()
-        self.delivered_on_gui_thread &= (
-            QApplication.instance().thread() == self.thread()
-        )
         self.snapshots.append(snapshot)
         super().apply_snapshot(snapshot)
         self.model_apply_ms.append((time.perf_counter() - started) * 1000)

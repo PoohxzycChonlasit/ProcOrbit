@@ -90,9 +90,14 @@ in-memory process state. It has no Tauri or frontend dependency. The desktop
 app owns the deterministic fixture source, the Tauri command boundary, and
 presentation. The frontend owns its filter text and other view-only state.
 
-The process identity is PID plus optional Unix start time in milliseconds. A
-missing start time remains explicitly unverified; a changed start time for the
-same PID replaces the prior process row. The `ProcessSource` boundary provides
+The process identity is PID plus optional exact Windows FILETIME creation
+ticks (100 ns units since 1601 UTC). Missing or zero creation-time evidence
+remains explicitly unverified; changed exact ticks for the same PID replace
+the prior process row. Unix milliseconds are derived separately for display
+and are never used for identity, parent ordering, or CPU baseline keys. The
+raw tick representation preserves the value supplied by the OS; it does not
+promise that OS timestamp resolution is 100 ns or that distinct process
+lifetimes always receive distinct ticks. The `ProcessSource` boundary provides
 raw cumulative CPU-time counters with an explicit counter unit, monotonic clock
 domain and timestamp, logical-CPU normalization basis, and separate wall-clock
 sample time. The Rust core derives host-normalized CPU percentage as `100 ×
@@ -128,9 +133,11 @@ supplies private-memory values only when explicitly present in its input. No
 Rust platform collector is implemented; the fixture does not validate native
 collection, WebView behavior, runtime isolation, or desktop acceptance.
 Unknown metrics carry a reason and no value; measured zero remains numeric
-zero. Unknown observations may preserve their wall-clock attempt time. The Rust
-core treats a future-dated value as unknown age; the desktop fixture currently
-clamps negative age to zero for display and can label it “Sampled now.”
+zero. Unknown observations preserve their wall-clock attempt time when
+available. Snapshot IPC carries each row's current-scan observation state
+separately from per-metric values and timestamps. The desktop presents retained
+rows as stale, keeps unknown values distinct from zero, and reports missing,
+invalid, or future metric timestamps without calling them fresh.
 
 The application assigns increasing snapshot sequences and the state accepts
 only newer raw scans. Raw `ProcessObservation`/`ProcessScan` inputs are distinct
@@ -147,7 +154,10 @@ do not establish the Rust-specific counter-window or private-memory semantics.
 The desktop candidate exposes only `get_process_snapshot`, registered both in
 the Tauri handler and the generated app-command manifest. Its capability names
 only the `main` window and that command; the command also checks the window
-label. The fixture app has no shell, filesystem, remote-content, or process
+label. Snapshot IPC carries exact FILETIME creation ticks as a decimal string
+for JavaScript-safe identity transport, a separate derived Unix-millisecond
+display time, and whether each row was observed in that scan. The fixture app
+has no shell, filesystem, remote-content, or process
 mutation plugin. Its local assets use a restrictive content security policy.
 Tauri documents that registered commands otherwise apply across windows and
 provides `AppManifest::commands` and capabilities for explicit restriction

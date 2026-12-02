@@ -10,9 +10,18 @@ let snapshotLoadState = "loading";
 let lastLoadError = null;
 
 function ageLabel(snapshotAt, sampleAt) {
-  if (sampleAt == null) return "";
-  const ageSeconds = Math.floor(Math.max(0, snapshotAt - sampleAt) / 1000);
-  return ageSeconds > 0 ? `Last sampled ${ageSeconds}s ago` : "Sampled now";
+  if (
+    !Number.isSafeInteger(snapshotAt) || snapshotAt < 0 ||
+    !Number.isSafeInteger(sampleAt) || sampleAt < 0
+  ) {
+    return "Age unavailable (invalid timestamp)";
+  }
+  if (sampleAt > snapshotAt) return "Sample timestamp is ahead of the snapshot clock";
+
+  const ageMs = snapshotAt - sampleAt;
+  if (ageMs === 0) return "Sampled in the snapshot millisecond";
+  const ageSeconds = Math.floor(ageMs / 1000);
+  return ageSeconds > 0 ? `Last sampled ${ageSeconds}s ago` : "Last sampled less than 1s ago";
 }
 
 function metricCell(metric, snapshotAt, formatValue) {
@@ -26,12 +35,14 @@ function metricCell(metric, snapshotAt, formatValue) {
     reason.className = "metric-status";
     reason.textContent = metric.status;
     cell.append(reason);
-  } else if (metric.sampledAtUnixMs != null) {
-    const age = document.createElement("span");
-    age.className = "metric-age";
-    age.textContent = ageLabel(snapshotAt, metric.sampledAtUnixMs);
-    cell.append(age);
   }
+
+  const age = document.createElement("span");
+  age.className = "metric-age";
+  age.textContent = metric.sampledAtUnixMs == null
+    ? "Timestamp unavailable"
+    : ageLabel(snapshotAt, metric.sampledAtUnixMs);
+  cell.append(age);
   return cell;
 }
 
@@ -50,6 +61,14 @@ function renderProcesses(snapshot) {
     label.className = "process-name";
     label.textContent = process.name ?? "Unknown process";
     name.append(label);
+    const observation = document.createElement("span");
+    observation.className = process.observedInSnapshot
+      ? "process-observation"
+      : "process-observation stale";
+    observation.textContent = process.observedInSnapshot
+      ? "Observed in this scan"
+      : "Retained from an earlier partial scan · stale";
+    name.append(observation);
     if (!process.identityVerified) {
       const identityNote = document.createElement("span");
       identityNote.className = "metric-status";

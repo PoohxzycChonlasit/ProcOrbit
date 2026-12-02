@@ -27,9 +27,9 @@ pub enum ParentResolution {
     ChildIdentityUnverified,
     /// The parent's creation time is unavailable.
     ParentIdentityUnverified(ProcessIdentity),
-    /// The parent creation time is later than the child's creation time.
+    /// The parent FILETIME creation time is later than the child's.
     ParentStartedAfterChild(ProcessIdentity),
-    /// Millisecond creation timestamps are equal, so parent-before-child
+    /// Exact creation ticks are equal, so parent-before-child
     /// ordering cannot be established.
     ParentStartOrderAmbiguous(ProcessIdentity),
     /// The exact parent identity supplied by the source differs from the
@@ -86,12 +86,12 @@ impl<'snapshot> ProcessRelationships<'snapshot> {
                                 ParentResolution::ChildIdentityUnverified
                             } else if !parent_identity.is_verified() {
                                 ParentResolution::ParentIdentityUnavailable(parent_pid)
-                            } else if parent_identity.started_at_unix_ms()
-                                > child_identity.started_at_unix_ms()
+                            } else if parent_identity.started_at_filetime_ticks()
+                                > child_identity.started_at_filetime_ticks()
                             {
                                 ParentResolution::ParentStartedAfterChild(parent_identity)
-                            } else if parent_identity.started_at_unix_ms()
-                                == child_identity.started_at_unix_ms()
+                            } else if parent_identity.started_at_filetime_ticks()
+                                == child_identity.started_at_filetime_ticks()
                             {
                                 ParentResolution::ParentStartOrderAmbiguous(parent_identity)
                             } else {
@@ -119,12 +119,12 @@ impl<'snapshot> ProcessRelationships<'snapshot> {
                                     expected: parent_identity,
                                     observed: observed_identity,
                                 }
-                            } else if parent_identity.started_at_unix_ms()
-                                > child_identity.started_at_unix_ms()
+                            } else if parent_identity.started_at_filetime_ticks()
+                                > child_identity.started_at_filetime_ticks()
                             {
                                 ParentResolution::ParentStartedAfterChild(parent_identity)
-                            } else if parent_identity.started_at_unix_ms()
-                                == child_identity.started_at_unix_ms()
+                            } else if parent_identity.started_at_filetime_ticks()
+                                == child_identity.started_at_filetime_ticks()
                             {
                                 ParentResolution::ParentStartOrderAmbiguous(parent_identity)
                             } else {
@@ -548,12 +548,14 @@ mod tests {
     use crate::ProcessIdentity;
     use std::collections::{BTreeMap, BTreeSet};
 
+    // Unit-only identity values are synthetic FILETIME ticks.
+
     #[test]
     fn cycle_detector_marks_only_members_of_a_cycle() {
-        let first = ProcessIdentity::new(1, Some(10));
-        let second = ProcessIdentity::new(2, Some(20));
-        let third = ProcessIdentity::new(3, Some(30));
-        let descendant = ProcessIdentity::new(4, Some(40));
+        let first = ProcessIdentity::from_filetime_ticks(1, Some(10));
+        let second = ProcessIdentity::from_filetime_ticks(2, Some(20));
+        let third = ProcessIdentity::from_filetime_ticks(3, Some(30));
+        let descendant = ProcessIdentity::from_filetime_ticks(4, Some(40));
         let edges = BTreeMap::from([
             (first, second),
             (second, first),

@@ -263,9 +263,11 @@ mod tests {
         ProcessSnapshot,
     };
 
+    // Unit-only identity values are synthetic FILETIME ticks.
+
     fn snapshot(sequence: u64, cpu_counter: u64, monotonic_ns: u64) -> ProcessSnapshotInput {
         let process = ProcessObservation::new(
-            ProcessIdentity::new(5, Some(50)),
+            ProcessIdentity::from_filetime_ticks(5, Some(50)),
             Some("worker.exe".to_owned()),
             Metric::measured(
                 CpuCounterSample::new(
@@ -328,7 +330,8 @@ mod tests {
     fn cpu_baselines_are_bounded_by_retained_process_lifetimes() {
         let mut state = ProcessState::new();
         for sequence in 1..=20 {
-            let identity = ProcessIdentity::new(sequence as u32, Some(sequence * 100));
+            let identity =
+                ProcessIdentity::from_filetime_ticks(sequence as u32, Some(sequence * 100));
             let observation = ProcessObservation::new(
                 identity,
                 None,

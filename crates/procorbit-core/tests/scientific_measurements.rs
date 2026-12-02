@@ -3,10 +3,13 @@ use std::convert::Infallible;
 
 use procorbit_core::{
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, CpuPercent,
-    CpuSamplingWindow, MemoryBytes, Metric, MetricStatus, MonotonicTimestamp, ParentResolution,
-    PrivateMemoryKind, ProcessApplication, ProcessIdentity, ProcessObservation,
-    ProcessRelationships, ProcessSample, ProcessScan, ProcessSource,
+    CpuSamplingWindow, IdentityChangeReason, MemoryBytes, Metric, MetricStatus, MonotonicTimestamp,
+    ParentResolution, PrivateMemoryKind, ProcessApplication, ProcessIdentity, ProcessObservation,
+    ProcessRelationships, ProcessSample, ProcessScan, ProcessSource, ProcessTransition,
 };
+
+// Small identity values are synthetic FILETIME ticks; precision cases below
+// use epoch-scale values to model the Windows wire representation.
 
 struct FixtureSource(VecDeque<ProcessScan>);
 
@@ -29,11 +32,11 @@ fn counter(value: u64, domain: u64, monotonic_ns: u64, logical_cpus: u32) -> Cpu
 
 fn observation(
     pid: u32,
-    started_at_ms: Option<u64>,
+    started_at_filetime_ticks: Option<u64>,
     cpu: Metric<CpuCounterSample>,
 ) -> ProcessObservation {
     ProcessObservation::new(
-        ProcessIdentity::new(pid, started_at_ms),
+        ProcessIdentity::from_filetime_ticks(pid, started_at_filetime_ticks),
         Some(format!("fixture-{pid}")),
         cpu,
         Metric::unknown(MetricStatus::NotSampled),
@@ -42,14 +45,14 @@ fn observation(
 
 fn measured_observation(
     pid: u32,
-    started_at_ms: Option<u64>,
+    started_at_filetime_ticks: Option<u64>,
     cpu_value: u64,
     mono_ns: u64,
     wall_ms: u64,
 ) -> ProcessObservation {
     observation(
         pid,
-        started_at_ms,
+        started_at_filetime_ticks,
         Metric::measured(counter(cpu_value, 1, mono_ns, 2), wall_ms),
     )
 }
@@ -383,8 +386,8 @@ fn stale_counter_baseline_is_replaced_without_inventing_utilization() {
 
 #[test]
 fn partial_retention_does_not_refresh_cpu_baseline_and_reobservation_uses_raw_delta() {
-    let root = ProcessIdentity::new(15, Some(150));
-    let child = ProcessIdentity::new(16, Some(160));
+    let root = ProcessIdentity::from_filetime_ticks(15, Some(150));
+    let child = ProcessIdentity::from_filetime_ticks(16, Some(160));
     let initial_root = measured_observation(15, Some(150), 0, 1_000_000_000, 1_000);
     let initial_child = measured_observation(16, Some(160), 0, 1_000_000_000, 1_000)
         .with_parent_identity(Some(root));
@@ -434,8 +437,8 @@ fn pid_match_is_a_tentative_parent_candidate_and_not_a_group_edge() {
 
     app.refresh().unwrap();
     let snapshot = app.refresh().unwrap();
-    let root = ProcessIdentity::new(20, Some(200));
-    let child = ProcessIdentity::new(21, Some(210));
+    let root = ProcessIdentity::from_filetime_ticks(20, Some(200));
+    let child = ProcessIdentity::from_filetime_ticks(21, Some(210));
     let relationships = ProcessRelationships::new(snapshot);
 
     assert_eq!(
@@ -470,16 +473,17 @@ fn retained_parent_pid_rows_are_stale_and_cannot_form_candidates() {
     let partial = app.refresh().unwrap();
     assert!(!partial.was_observed(22));
     assert_eq!(
-        ProcessRelationships::new(partial).parent_of(ProcessIdentity::new(23, Some(230))),
+        ProcessRelationships::new(partial)
+            .parent_of(ProcessIdentity::from_filetime_ticks(23, Some(230))),
         Some(&ParentResolution::ParentNotObserved(22))
     );
 }
 
 #[test]
 fn exact_windows_are_aggregated_separately_and_report_group_coverage() {
-    let root = ProcessIdentity::new(30, Some(300));
+    let root = ProcessIdentity::from_filetime_ticks(30, Some(300));
     let exact_child = ProcessObservation::new(
-        ProcessIdentity::new(31, Some(310)),
+        ProcessIdentity::from_filetime_ticks(31, Some(310)),
         Some("child".to_owned()),
         Metric::measured(counter(1_000_000_000, 1, 2_000_000_000, 2), 2_500),
         Metric::unknown(MetricStatus::NotSampled),
@@ -492,7 +496,7 @@ fn exact_windows_are_aggregated_separately_and_report_group_coverage() {
             vec![
                 measured_observation(30, Some(300), 0, 1_000_000_000, 1_000),
                 ProcessObservation::new(
-                    ProcessIdentity::new(31, Some(310)),
+                    ProcessIdentity::from_filetime_ticks(31, Some(310)),
                     Some("child".to_owned()),
                     Metric::measured(counter(0, 1, 1_000_000_000, 2), 1_000),
                     Metric::unknown(MetricStatus::NotSampled),
@@ -529,7 +533,7 @@ fn exact_windows_are_aggregated_separately_and_report_group_coverage() {
 
 #[test]
 fn private_memory_semantics_stay_distinct_and_unknown_members_are_not_zero() {
-    let root = ProcessIdentity::new(40, Some(400));
+    let root = ProcessIdentity::from_filetime_ticks(40, Some(400));
     let first = ProcessObservation::new(
         root,
         Some("root".to_owned()),
@@ -539,7 +543,7 @@ fn private_memory_semantics_stay_distinct_and_unknown_members_are_not_zero() {
     .with_private_working_set(Metric::measured(MemoryBytes::new(0), 1_000))
     .with_private_commit(Metric::unknown(MetricStatus::AccessDenied));
     let second = ProcessObservation::new(
-        ProcessIdentity::new(41, Some(410)),
+        ProcessIdentity::from_filetime_ticks(41, Some(410)),
         Some("child".to_owned()),
         Metric::unknown(MetricStatus::Unavailable),
         Metric::measured(MemoryBytes::new(200), 1_000),
@@ -583,8 +587,8 @@ fn private_memory_semantics_stay_distinct_and_unknown_members_are_not_zero() {
 
 #[test]
 fn retained_memory_rows_are_not_fresh_aggregate_contributions() {
-    let root = ProcessIdentity::new(70, Some(700));
-    let child = ProcessIdentity::new(71, Some(710));
+    let root = ProcessIdentity::from_filetime_ticks(70, Some(700));
+    let child = ProcessIdentity::from_filetime_ticks(71, Some(710));
     let initial_root = ProcessObservation::new(
         root,
         Some("root".to_owned()),
@@ -642,6 +646,106 @@ fn unverified_process_lifetimes_do_not_produce_cpu_measurements() {
 }
 
 #[test]
+fn creation_ticks_in_the_same_millisecond_are_distinct_process_lifetimes() {
+    const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    const FIRST_CREATION_TICKS: u64 = 133_485_408_000_000_001;
+    const SECOND_CREATION_TICKS: u64 = 133_485_408_000_000_002;
+
+    let first_millisecond = (FIRST_CREATION_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    let second_millisecond = (SECOND_CREATION_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    assert_eq!(first_millisecond, second_millisecond);
+
+    assert_ne!(
+        ProcessIdentity::from_filetime_ticks(52, Some(FIRST_CREATION_TICKS)),
+        ProcessIdentity::from_filetime_ticks(52, Some(SECOND_CREATION_TICKS)),
+        "same-PID creation times in one display millisecond must retain distinct identities"
+    );
+    assert_eq!(
+        ProcessIdentity::from_filetime_ticks(52, Some(FIRST_CREATION_TICKS)).started_at_unix_ms(),
+        Some(first_millisecond)
+    );
+    assert_eq!(
+        ProcessIdentity::from_filetime_ticks(52, Some(SECOND_CREATION_TICKS)).started_at_unix_ms(),
+        Some(first_millisecond)
+    );
+}
+
+#[test]
+fn zero_or_missing_creation_time_is_not_verified_identity_evidence() {
+    assert!(!ProcessIdentity::from_filetime_ticks(54, None).is_verified());
+    assert!(!ProcessIdentity::from_filetime_ticks(54, Some(0)).is_verified());
+}
+
+#[test]
+fn pid_reuse_within_one_millisecond_starts_a_new_cpu_baseline() {
+    const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    const FIRST_CREATION_TICKS: u64 = 133_485_408_000_000_001;
+    const SECOND_CREATION_TICKS: u64 = 133_485_408_000_000_002;
+    let first_millisecond = (FIRST_CREATION_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    let second_millisecond = (SECOND_CREATION_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+
+    let mut app = application(vec![
+        scan(
+            first_millisecond,
+            true,
+            vec![measured_observation(
+                53,
+                Some(FIRST_CREATION_TICKS),
+                0,
+                1_000_000_000,
+                first_millisecond,
+            )],
+        ),
+        scan(
+            second_millisecond,
+            true,
+            vec![measured_observation(
+                53,
+                Some(SECOND_CREATION_TICKS),
+                1_000_000_000,
+                2_000_000_000,
+                second_millisecond,
+            )],
+        ),
+        scan(
+            second_millisecond + 1,
+            true,
+            vec![measured_observation(
+                53,
+                Some(SECOND_CREATION_TICKS),
+                2_000_000_000,
+                3_000_000_000,
+                second_millisecond + 1,
+            )],
+        ),
+    ]);
+
+    app.refresh().unwrap();
+    let replacement = app.refresh().unwrap();
+    assert_eq!(
+        replacement.processes()[0].cpu().status(),
+        Some(MetricStatus::WaitingForSecondSample),
+        "a replacement lifetime must not derive CPU from the prior PID lifetime"
+    );
+    assert_eq!(
+        app.state().transitions(),
+        &[ProcessTransition::IdentityChanged {
+            previous: ProcessIdentity::from_filetime_ticks(53, Some(FIRST_CREATION_TICKS)),
+            current: ProcessIdentity::from_filetime_ticks(53, Some(SECOND_CREATION_TICKS)),
+            reason: IdentityChangeReason::VerifiedPidReuse,
+        }]
+    );
+    assert_eq!(
+        app.refresh().unwrap().processes()[0]
+            .cpu()
+            .value()
+            .unwrap()
+            .utilization(),
+        CpuPercent::new(50.0).unwrap()
+    );
+}
+
+#[test]
 fn pid_reuse_starts_a_new_cpu_baseline_for_the_new_lifetime() {
     let mut app = application(vec![
         scan(
@@ -691,7 +795,7 @@ fn pid_reuse_starts_a_new_cpu_baseline_for_the_new_lifetime() {
 #[test]
 fn process_samples_expose_three_separate_memory_metrics() {
     let observation = ProcessObservation::new(
-        ProcessIdentity::new(60, Some(600)),
+        ProcessIdentity::from_filetime_ticks(60, Some(600)),
         None,
         Metric::unknown(MetricStatus::Unavailable),
         Metric::measured(MemoryBytes::new(1), 1),

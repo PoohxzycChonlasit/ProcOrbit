@@ -8,6 +8,9 @@ use procorbit_core::{
     ProcessSource, ProcessTransition,
 };
 
+// Small identity values are synthetic FILETIME ticks unless a precision test
+// explicitly uses an epoch-scale value.
+
 struct FixtureSource(VecDeque<ProcessScan>);
 
 impl ProcessSource for FixtureSource {
@@ -20,12 +23,12 @@ impl ProcessSource for FixtureSource {
 
 fn process(
     pid: u32,
-    started_at: Option<u64>,
+    started_at_filetime_ticks: Option<u64>,
     parent_pid: Option<u32>,
     cpu: Metric<CpuCounterSample>,
 ) -> ProcessObservation {
     ProcessObservation::new(
-        ProcessIdentity::new(pid, started_at),
+        ProcessIdentity::from_filetime_ticks(pid, started_at_filetime_ticks),
         Some(format!("p{pid}")),
         cpu,
         Metric::unknown(MetricStatus::NotSampled),
@@ -35,12 +38,12 @@ fn process(
 
 fn process_with_parent_identity(
     pid: u32,
-    started_at: Option<u64>,
+    started_at_filetime_ticks: Option<u64>,
     parent: ProcessIdentity,
     cpu: Metric<CpuCounterSample>,
 ) -> ProcessObservation {
     ProcessObservation::new(
-        ProcessIdentity::new(pid, started_at),
+        ProcessIdentity::from_filetime_ticks(pid, started_at_filetime_ticks),
         Some(format!("p{pid}")),
         cpu,
         Metric::unknown(MetricStatus::NotSampled),
@@ -78,8 +81,8 @@ fn next_snapshot(application: &mut ProcessApplication<FixtureSource>) -> Process
 
 #[test]
 fn lifecycle_distinguishes_first_observation_continuation_reuse_and_confirmed_absence() {
-    let identity = ProcessIdentity::new(7, Some(70));
-    let replacement = ProcessIdentity::new(7, Some(170));
+    let identity = ProcessIdentity::from_filetime_ticks(7, Some(70));
+    let replacement = ProcessIdentity::from_filetime_ticks(7, Some(170));
     let mut app = application(vec![
         scan(1_000, true, vec![process(7, Some(70), None, unknown_cpu())]),
         scan(2_000, true, vec![process(7, Some(70), None, unknown_cpu())]),
@@ -119,8 +122,8 @@ fn lifecycle_distinguishes_first_observation_continuation_reuse_and_confirmed_ab
 
 #[test]
 fn unverified_pid_change_is_not_reported_as_confirmed_reuse() {
-    let previous = ProcessIdentity::new(8, None);
-    let current = ProcessIdentity::new(8, Some(180));
+    let previous = ProcessIdentity::from_filetime_ticks(8, None);
+    let current = ProcessIdentity::from_filetime_ticks(8, Some(180));
     let mut app = application(vec![
         scan(1_000, true, vec![process(8, None, None, unknown_cpu())]),
         scan(
@@ -143,7 +146,7 @@ fn unverified_pid_change_is_not_reported_as_confirmed_reuse() {
 
 #[test]
 fn unverified_continuity_and_reobservation_after_partial_are_not_called_continued() {
-    let identity = ProcessIdentity::new(8, None);
+    let identity = ProcessIdentity::from_filetime_ticks(8, None);
     let mut app = application(vec![
         scan(1_000, true, vec![process(8, None, None, unknown_cpu())]),
         scan(2_000, true, vec![process(8, None, None, unknown_cpu())]),
@@ -171,7 +174,7 @@ fn unverified_continuity_and_reobservation_after_partial_are_not_called_continue
 
 #[test]
 fn verified_lifetime_returning_after_partial_is_reobserved_not_continued() {
-    let identity = ProcessIdentity::new(18, Some(180));
+    let identity = ProcessIdentity::from_filetime_ticks(18, Some(180));
     let mut app = application(vec![
         scan(
             1_000,
@@ -202,7 +205,7 @@ fn verified_lifetime_returning_after_partial_is_reobserved_not_continued() {
 
 #[test]
 fn complete_absence_confirms_removal_after_a_partial_retention() {
-    let identity = ProcessIdentity::new(9, Some(90));
+    let identity = ProcessIdentity::from_filetime_ticks(9, Some(90));
     let mut app = application(vec![
         scan(1_000, true, vec![process(9, Some(90), None, unknown_cpu())]),
         scan(2_000, false, vec![]),
@@ -250,7 +253,7 @@ fn partial_scan_retention_expires_after_one_missed_scan_and_stays_bounded_under_
         app.state()
             .transitions()
             .contains(&ProcessTransition::RetainedAfterPartial {
-                identity: ProcessIdentity::new(1, Some(10)),
+                identity: ProcessIdentity::from_filetime_ticks(1, Some(10)),
                 consecutive_misses: 1,
             })
     );
@@ -261,7 +264,7 @@ fn partial_scan_retention_expires_after_one_missed_scan_and_stays_bounded_under_
         app.state()
             .transitions()
             .contains(&ProcessTransition::ExpiredAfterPartial(
-                ProcessIdentity::new(1, Some(10))
+                ProcessIdentity::from_filetime_ticks(1, Some(10))
             ))
     );
 
@@ -322,25 +325,25 @@ fn parent_links_require_verified_lifetimes_and_non_reversed_creation_order() {
             process_with_parent_identity(
                 11,
                 Some(200),
-                ProcessIdentity::new(10, Some(100)),
+                ProcessIdentity::from_filetime_ticks(10, Some(100)),
                 unknown_cpu(),
             ),
             process_with_parent_identity(
                 12,
                 None,
-                ProcessIdentity::new(10, Some(100)),
+                ProcessIdentity::from_filetime_ticks(10, Some(100)),
                 unknown_cpu(),
             ),
             process_with_parent_identity(
                 13,
                 Some(90),
-                ProcessIdentity::new(10, Some(100)),
+                ProcessIdentity::from_filetime_ticks(10, Some(100)),
                 unknown_cpu(),
             ),
             process_with_parent_identity(
                 14,
                 Some(100),
-                ProcessIdentity::new(10, Some(100)),
+                ProcessIdentity::from_filetime_ticks(10, Some(100)),
                 unknown_cpu(),
             ),
         ],
@@ -349,30 +352,29 @@ fn parent_links_require_verified_lifetimes_and_non_reversed_creation_order() {
     let relationships = ProcessRelationships::new(&snapshot);
 
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(11, Some(200))),
-        Some(&ParentResolution::Resolved(ProcessIdentity::new(
-            10,
-            Some(100)
-        )))
-    );
-    assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(10, Some(100))),
-        Some(&ParentResolution::NoParent)
-    );
-    assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(12, None)),
-        Some(&ParentResolution::ChildIdentityUnverified)
-    );
-    assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(13, Some(90))),
-        Some(&ParentResolution::ParentStartedAfterChild(
-            ProcessIdentity::new(10, Some(100))
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(11, Some(200))),
+        Some(&ParentResolution::Resolved(
+            ProcessIdentity::from_filetime_ticks(10, Some(100))
         ))
     );
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(14, Some(100))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(10, Some(100))),
+        Some(&ParentResolution::NoParent)
+    );
+    assert_eq!(
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(12, None)),
+        Some(&ParentResolution::ChildIdentityUnverified)
+    );
+    assert_eq!(
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(13, Some(90))),
+        Some(&ParentResolution::ParentStartedAfterChild(
+            ProcessIdentity::from_filetime_ticks(10, Some(100))
+        ))
+    );
+    assert_eq!(
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(14, Some(100))),
         Some(&ParentResolution::ParentStartOrderAmbiguous(
-            ProcessIdentity::new(10, Some(100))
+            ProcessIdentity::from_filetime_ticks(10, Some(100))
         ))
     );
 }
@@ -386,10 +388,68 @@ fn pid_only_parent_evidence_never_becomes_exact_when_creation_order_is_ambiguous
     let relationships = ProcessRelationships::new(&snapshot);
 
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(11, Some(100))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(11, Some(100))),
         Some(&ParentResolution::ParentStartOrderAmbiguous(
-            ProcessIdentity::new(10, Some(100))
+            ProcessIdentity::from_filetime_ticks(10, Some(100))
         ))
+    );
+}
+
+#[test]
+fn exact_parent_identity_and_order_use_creation_ticks_within_one_millisecond() {
+    const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    const PARENT_TICKS: u64 = 133_485_408_000_000_001;
+    const REUSED_PARENT_TICKS: u64 = 133_485_408_000_000_002;
+    const CHILD_TICKS: u64 = 133_485_408_000_000_003;
+    let parent_ms = (PARENT_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    let reused_parent_ms = (REUSED_PARENT_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    let child_ms = (CHILD_TICKS - FILETIME_UNIX_EPOCH_TICKS) / 10_000;
+    assert_eq!(parent_ms, reused_parent_ms);
+    assert_eq!(parent_ms, child_ms);
+
+    let mut exact_app = application(vec![scan(
+        parent_ms,
+        true,
+        vec![
+            process(10, Some(PARENT_TICKS), None, unknown_cpu()),
+            process_with_parent_identity(
+                11,
+                Some(CHILD_TICKS),
+                ProcessIdentity::from_filetime_ticks(10, Some(PARENT_TICKS)),
+                unknown_cpu(),
+            ),
+        ],
+    )]);
+    let exact_snapshot = next_snapshot(&mut exact_app);
+    let exact_relationships = ProcessRelationships::new(&exact_snapshot);
+    assert_eq!(
+        exact_relationships.parent_of(ProcessIdentity::from_filetime_ticks(11, Some(CHILD_TICKS))),
+        Some(&ParentResolution::Resolved(
+            ProcessIdentity::from_filetime_ticks(10, Some(PARENT_TICKS))
+        ))
+    );
+
+    let mut reused_app = application(vec![scan(
+        parent_ms,
+        true,
+        vec![
+            process(10, Some(REUSED_PARENT_TICKS), None, unknown_cpu()),
+            process_with_parent_identity(
+                11,
+                Some(CHILD_TICKS),
+                ProcessIdentity::from_filetime_ticks(10, Some(PARENT_TICKS)),
+                unknown_cpu(),
+            ),
+        ],
+    )]);
+    let reused_snapshot = next_snapshot(&mut reused_app);
+    let reused_relationships = ProcessRelationships::new(&reused_snapshot);
+    assert_eq!(
+        reused_relationships.parent_of(ProcessIdentity::from_filetime_ticks(11, Some(CHILD_TICKS))),
+        Some(&ParentResolution::ParentIdentityMismatch {
+            expected: ProcessIdentity::from_filetime_ticks(10, Some(PARENT_TICKS)),
+            observed: ProcessIdentity::from_filetime_ticks(10, Some(REUSED_PARENT_TICKS)),
+        })
     );
 }
 
@@ -403,7 +463,7 @@ fn parent_pid_reuse_and_partial_absence_never_attach_to_an_unobserved_or_later_p
             process_with_parent_identity(
                 11,
                 Some(200),
-                ProcessIdentity::new(10, Some(100)),
+                ProcessIdentity::from_filetime_ticks(10, Some(100)),
                 unknown_cpu(),
             ),
         ],
@@ -411,10 +471,10 @@ fn parent_pid_reuse_and_partial_absence_never_attach_to_an_unobserved_or_later_p
     let reused = next_snapshot(&mut reused_app);
     let relationships = ProcessRelationships::new(&reused);
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(11, Some(200))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(11, Some(200))),
         Some(&ParentResolution::ParentIdentityMismatch {
-            expected: ProcessIdentity::new(10, Some(100)),
-            observed: ProcessIdentity::new(10, Some(300)),
+            expected: ProcessIdentity::from_filetime_ticks(10, Some(100)),
+            observed: ProcessIdentity::from_filetime_ticks(10, Some(300)),
         })
     );
 
@@ -427,7 +487,7 @@ fn parent_pid_reuse_and_partial_absence_never_attach_to_an_unobserved_or_later_p
                 process_with_parent_identity(
                     21,
                     Some(200),
-                    ProcessIdentity::new(20, Some(100)),
+                    ProcessIdentity::from_filetime_ticks(20, Some(100)),
                     unknown_cpu(),
                 ),
             ],
@@ -438,7 +498,7 @@ fn parent_pid_reuse_and_partial_absence_never_attach_to_an_unobserved_or_later_p
             vec![process_with_parent_identity(
                 21,
                 Some(200),
-                ProcessIdentity::new(20, Some(100)),
+                ProcessIdentity::from_filetime_ticks(20, Some(100)),
                 unknown_cpu(),
             )],
         ),
@@ -448,15 +508,15 @@ fn parent_pid_reuse_and_partial_absence_never_attach_to_an_unobserved_or_later_p
     let current = app.state().snapshot().unwrap();
     let relationships = ProcessRelationships::new(current);
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(21, Some(200))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(21, Some(200))),
         Some(&ParentResolution::ParentNotObserved(20))
     );
 }
 
 #[test]
 fn retained_rows_are_excluded_from_relationships_and_cpu_contributions() {
-    let root = ProcessIdentity::new(30, Some(300));
-    let child = ProcessIdentity::new(31, Some(310));
+    let root = ProcessIdentity::from_filetime_ticks(30, Some(300));
+    let child = ProcessIdentity::from_filetime_ticks(31, Some(310));
     let mut app = application(vec![
         scan(
             1_000,
@@ -510,13 +570,13 @@ fn self_parent_and_ambiguous_timestamp_cycles_are_rejected() {
             process_with_parent_identity(
                 2,
                 Some(10),
-                ProcessIdentity::new(3, Some(10)),
+                ProcessIdentity::from_filetime_ticks(3, Some(10)),
                 unknown_cpu(),
             ),
             process_with_parent_identity(
                 3,
                 Some(10),
-                ProcessIdentity::new(2, Some(10)),
+                ProcessIdentity::from_filetime_ticks(2, Some(10)),
                 unknown_cpu(),
             ),
         ],
@@ -525,26 +585,26 @@ fn self_parent_and_ambiguous_timestamp_cycles_are_rejected() {
     let relationships = ProcessRelationships::new(&snapshot);
 
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(1, Some(10))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(1, Some(10))),
         Some(&ParentResolution::SelfReference)
     );
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(2, Some(10))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(2, Some(10))),
         Some(&ParentResolution::ParentStartOrderAmbiguous(
-            ProcessIdentity::new(3, Some(10))
+            ProcessIdentity::from_filetime_ticks(3, Some(10))
         ))
     );
     assert_eq!(
-        relationships.parent_of(ProcessIdentity::new(3, Some(10))),
+        relationships.parent_of(ProcessIdentity::from_filetime_ticks(3, Some(10))),
         Some(&ParentResolution::ParentStartOrderAmbiguous(
-            ProcessIdentity::new(2, Some(10))
+            ProcessIdentity::from_filetime_ticks(2, Some(10))
         ))
     );
 }
 
 #[test]
 fn group_cpu_aggregates_only_identical_monotonic_windows_and_reports_coverage() {
-    let root = ProcessIdentity::new(10, Some(100));
+    let root = ProcessIdentity::from_filetime_ticks(10, Some(100));
     let mut app = application(vec![
         scan(
             1_000,
@@ -643,8 +703,8 @@ fn group_cpu_aggregates_only_identical_monotonic_windows_and_reports_coverage() 
 
 #[test]
 fn partial_group_aggregation_exposes_incomplete_scan_and_unknown_metric_statuses() {
-    let root = ProcessIdentity::new(1, Some(10));
-    let child = ProcessIdentity::new(2, Some(20));
+    let root = ProcessIdentity::from_filetime_ticks(1, Some(10));
+    let child = ProcessIdentity::from_filetime_ticks(2, Some(20));
     let mut app = application(vec![
         scan(
             2_000,
@@ -699,7 +759,7 @@ fn partial_group_aggregation_exposes_incomplete_scan_and_unknown_metric_statuses
 #[test]
 fn missing_parent_evidence_keeps_group_membership_incomplete() {
     let root = ProcessObservation::new(
-        ProcessIdentity::new(1, Some(10)),
+        ProcessIdentity::from_filetime_ticks(1, Some(10)),
         Some("root".to_owned()),
         counter_cpu(0, 1_000_000_000, 1_000),
         Metric::unknown(MetricStatus::NotSampled),
@@ -709,7 +769,7 @@ fn missing_parent_evidence_keeps_group_membership_incomplete() {
     let snapshot = next_snapshot(&mut app);
     let relationships = ProcessRelationships::new(&snapshot);
     let aggregate = relationships
-        .cpu_aggregate(ProcessIdentity::new(1, Some(10)))
+        .cpu_aggregate(ProcessIdentity::from_filetime_ticks(1, Some(10)))
         .unwrap();
 
     assert!(aggregate.scan_complete());
@@ -718,7 +778,7 @@ fn missing_parent_evidence_keeps_group_membership_incomplete() {
     assert_eq!(aggregate.process_count(), 1);
     assert!(
         relationships
-            .cpu_aggregate(ProcessIdentity::new(1, None))
+            .cpu_aggregate(ProcessIdentity::from_filetime_ticks(1, None))
             .is_none()
     );
 
@@ -728,7 +788,7 @@ fn missing_parent_evidence_keeps_group_membership_incomplete() {
     let unverified_relationships = ProcessRelationships::new(&unverified_snapshot);
     assert!(
         unverified_relationships
-            .cpu_aggregate(ProcessIdentity::new(2, None))
+            .cpu_aggregate(ProcessIdentity::from_filetime_ticks(2, None))
             .is_none()
     );
 }
@@ -736,7 +796,7 @@ fn missing_parent_evidence_keeps_group_membership_incomplete() {
 #[test]
 fn unknown_memory_is_not_coerced_during_state_reconciliation() {
     let sample = ProcessObservation::new(
-        ProcessIdentity::new(1, Some(10)),
+        ProcessIdentity::from_filetime_ticks(1, Some(10)),
         None,
         unknown_cpu(),
         Metric::unknown(MetricStatus::AccessDenied),

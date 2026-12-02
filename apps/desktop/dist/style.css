@@ -162,6 +162,7 @@ tbody tr:last-child td {
 }
 
 .metric-status,
+.process-observation,
 .metric-age {
   display: block;
   margin-top: 4px;
