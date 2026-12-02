@@ -1,16 +1,8 @@
 import type { ProcessDto } from "./tauri/process-snapshot";
-
-const U64_MAX = "18446744073709551615";
+import { verifiedFiletimeTicks } from "./process-identity.ts";
 
 function validFiletimeTicks(process: ProcessDto): string | null {
-  const ticks = process.startedAtFiletimeTicks;
-  if (!process.identityVerified || typeof ticks !== "string" || !/^[1-9]\d{0,19}$/.test(ticks)) {
-    return null;
-  }
-  if (ticks.length > U64_MAX.length || (ticks.length === U64_MAX.length && ticks > U64_MAX)) {
-    return null;
-  }
-  return ticks;
+  return verifiedFiletimeTicks(process.identityVerified, process.startedAtFiletimeTicks);
 }
 
 function compareDecimalStrings(left: string, right: string): number {

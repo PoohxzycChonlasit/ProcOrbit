@@ -18,9 +18,10 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 export function resolveSelectedProcess(
   snapshot: ProcessSnapshotDto,
   selectedKey: string,
+  snapshotToken: number,
 ): ProcessDto | null {
   return snapshot.processes.find(
-    (process) => processIdentityKey(process, snapshot.sequence) === selectedKey,
+    (process) => processIdentityKey(process, snapshotToken) === selectedKey,
   ) ?? null;
 }
 

@@ -1,3 +1,5 @@
+import { verifiedFiletimeTicks } from "../process-identity.ts";
+
 export interface MetricDto<T> {
   readonly value: T | null;
   readonly sampledAtUnixMs: number | null;
@@ -36,8 +38,6 @@ declare global {
   }
 }
 
-const FILETIME_U64_MAX = "18446744073709551615";
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -47,10 +47,11 @@ function numberOrInvalid(value: unknown): number | null {
   return typeof value === "number" ? value : Number.NaN;
 }
 
-function validFiletimeTicks(value: unknown): value is string {
-  if (typeof value !== "string" || !/^[1-9]\d{0,19}$/.test(value)) return false;
-  return value.length < FILETIME_U64_MAX.length ||
-    (value.length === FILETIME_U64_MAX.length && value <= FILETIME_U64_MAX);
+function parseSnapshotSequence(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new Error("Rust returned an invalid snapshot sequence.");
+  }
+  return value as number;
 }
 
 function parseMetric(value: unknown, kind: "cpu" | "memory"): MetricDto<number> {
@@ -89,7 +90,7 @@ function parseProcess(value: unknown): ProcessDto {
   const ticks = typeof value.startedAtFiletimeTicks === "string"
     ? value.startedAtFiletimeTicks
     : null;
-  const identityVerified = value.identityVerified === true && validFiletimeTicks(ticks);
+  const identityVerified = verifiedFiletimeTicks(value.identityVerified, ticks) !== null;
   const parsedCpu = parseMetric(value.cpu, "cpu");
   const cpu = identityVerified || parsedCpu.value === null
     ? parsedCpu
@@ -117,7 +118,7 @@ export function parseProcessSnapshot(value: unknown): ProcessSnapshotDto {
   }
 
   return {
-    sequence: numberOrInvalid(value.sequence) ?? Number.NaN,
+    sequence: parseSnapshotSequence(value.sequence),
     sampledAtUnixMs: numberOrInvalid(value.sampledAtUnixMs) ?? Number.NaN,
     complete: value.complete,
     processes: value.processes.map(parseProcess),

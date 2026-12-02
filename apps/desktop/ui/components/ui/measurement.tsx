@@ -11,6 +11,7 @@ import { cn } from "../../lib/cn";
 
 export interface MeasurementProps {
   readonly label: string;
+  readonly resource: "cpu" | "memory";
   readonly metric: MetricDto<number>;
   readonly snapshotAtUnixMs: number;
   readonly formatValue: (value: number) => string;
@@ -19,6 +20,7 @@ export interface MeasurementProps {
 
 export function Measurement({
   label,
+  resource,
   metric,
   snapshotAtUnixMs,
   formatValue,
@@ -27,7 +29,7 @@ export function Measurement({
   const status = metricStatusText(metric);
 
   return (
-    <div className={cn("measurement", compact && "measurement-compact")}>
+    <div className={cn("measurement", compact && "measurement-compact")} data-resource={resource}>
       <span className="measurement-label">{label}</span>
       <div className="measurement-reading">
         <span className="measurement-value">{metricValueText(metric, formatValue)}</span>

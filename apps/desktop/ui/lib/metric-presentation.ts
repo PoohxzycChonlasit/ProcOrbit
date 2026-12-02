@@ -1,5 +1,23 @@
 import type { MetricDto } from "./tauri/process-snapshot";
 
+export const RSS_MEMORY_LABEL = "Memory (RSS)";
+
+const resourceValueFormatter = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+export function formatCpuPercent(value: number): string {
+  if (value > 0 && value < 0.05) return "<0.1%";
+  return `${resourceValueFormatter.format(value)}%`;
+}
+
+export function formatRssMemory(bytes: number): string {
+  const mebibytes = bytes / (1024 * 1024);
+  if (mebibytes > 0 && mebibytes < 0.05) return "<0.1 MiB";
+  return `${resourceValueFormatter.format(mebibytes)} MiB`;
+}
+
 export type MetricTimestampState =
   | { readonly kind: "missing" }
   | { readonly kind: "invalid" }
