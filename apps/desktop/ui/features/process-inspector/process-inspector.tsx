@@ -4,7 +4,13 @@ import { Button } from "../../components/ui/button";
 import { CloseIcon } from "../../components/ui/icons";
 import { Measurement } from "../../components/ui/measurement";
 import { hasVerifiedLifetimeIdentity, observationText } from "../../lib/process-presentation";
-import { formatCpuPercent, formatRssMemory, RSS_MEMORY_LABEL } from "../../lib/metric-presentation";
+import {
+  formatCpuPercent,
+  formatMemoryBytes,
+  PRIVATE_COMMIT_LABEL,
+  PRIVATE_WORKING_SET_LABEL,
+  RSS_MEMORY_LABEL,
+} from "../../lib/metric-presentation";
 import type { ProcessDto } from "../../lib/tauri/process-snapshot";
 
 export interface ProcessInspectorProps {
@@ -105,7 +111,21 @@ export function ProcessInspector({
           resource="memory"
           metric={process.memoryRss}
           snapshotAtUnixMs={snapshotAtUnixMs}
-          formatValue={formatRssMemory}
+          formatValue={formatMemoryBytes}
+        />
+        <Measurement
+          label={PRIVATE_COMMIT_LABEL}
+          resource="memory"
+          metric={process.memoryPrivateCommit}
+          snapshotAtUnixMs={snapshotAtUnixMs}
+          formatValue={formatMemoryBytes}
+        />
+        <Measurement
+          label={PRIVATE_WORKING_SET_LABEL}
+          resource="memory"
+          metric={process.memoryPrivateWorkingSet}
+          snapshotAtUnixMs={snapshotAtUnixMs}
+          formatValue={formatMemoryBytes}
         />
       </section>
 

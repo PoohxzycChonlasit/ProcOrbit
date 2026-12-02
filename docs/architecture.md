@@ -176,16 +176,24 @@ terminated unless the scan is complete. The frozen Python reference and
 identity, unknown-value, partial-scan, stale-time, and sequence behavior; they
 do not establish the Rust-specific counter-window or private-memory semantics.
 
-The desktop candidate exposes only `get_process_snapshot`, registered both in
-the Tauri handler and the generated app-command manifest. Its capability names
-only the `main` window and that command; the command also checks the window
-label. Snapshot IPC carries exact FILETIME creation ticks as a decimal string
-for JavaScript-safe identity transport, a separate derived Unix-millisecond
-display time, and whether each row was observed in that scan. The fixture app
-has no shell, filesystem, remote-content, or process
-mutation plugin. Its local assets use a restrictive content security policy.
-Tauri documents that registered commands otherwise apply across windows and
-provides `AppManifest::commands` and capabilities for explicit restriction
+The desktop fixture exposes `get_process_snapshot` and
+`refresh_process_snapshot`, registered in both the Tauri handler and generated
+app-command manifest. The former passively returns the last accepted fixture
+snapshot; it does not consume an observation. The latter consumes exactly one
+scripted observation after an explicit user request. A source failure returns
+an error and leaves the last accepted snapshot, sequence, and CPU baselines
+unchanged. Exhausted fixture data remains an error rather than replaying old
+observations. Neither command invokes the Windows source, and the fixture has
+no timer or background polling. Its capability names only the `main` window
+and these two commands; both commands also check the window label. Snapshot
+IPC carries exact FILETIME creation ticks as a decimal string for
+JavaScript-safe identity transport, separate display time, row observation
+state, and distinct RSS, private-commit, and private-working-set metrics with
+their own values, statuses, and timestamps. Unsupported private working set
+remains unavailable. The fixture app has no shell, filesystem, remote-content,
+or process-mutation plugin. Its local assets use a restrictive content security
+policy. Tauri documents that registered commands otherwise apply across
+windows and provides `AppManifest::commands` and capabilities for explicit restriction
 ([capabilities and command permissions](https://v2.tauri.app/security/capabilities/),
 [frontend commands](https://v2.tauri.app/develop/calling-rust/),
 [content security policy](https://v2.tauri.app/security/csp/)).

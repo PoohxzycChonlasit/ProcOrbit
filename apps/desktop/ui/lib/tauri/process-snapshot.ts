@@ -17,6 +17,8 @@ export interface ProcessDto {
   readonly name: string | null;
   readonly cpu: MetricDto<number>;
   readonly memoryRss: MetricDto<number>;
+  readonly memoryPrivateCommit: MetricDto<number>;
+  readonly memoryPrivateWorkingSet: MetricDto<number>;
 }
 
 export interface ProcessSnapshotDto {
@@ -109,6 +111,8 @@ function parseProcess(value: unknown): ProcessDto {
     name: typeof value.name === "string" ? value.name : null,
     cpu,
     memoryRss: parseMetric(value.memoryRss, "memory"),
+    memoryPrivateCommit: parseMetric(value.memoryPrivateCommit, "memory"),
+    memoryPrivateWorkingSet: parseMetric(value.memoryPrivateWorkingSet, "memory"),
   };
 }
 
@@ -125,7 +129,9 @@ export function parseProcessSnapshot(value: unknown): ProcessSnapshotDto {
   };
 }
 
-export async function getProcessSnapshot(): Promise<ProcessSnapshotDto> {
+async function invokeProcessSnapshot(
+  command: "get_process_snapshot" | "refresh_process_snapshot",
+): Promise<ProcessSnapshotDto> {
   if (typeof window === "undefined") {
     throw new Error("The process snapshot is available only in the desktop fixture.");
   }
@@ -135,5 +141,13 @@ export async function getProcessSnapshot(): Promise<ProcessSnapshotDto> {
     throw new Error("Tauri IPC is unavailable. Open the controlled desktop fixture.");
   }
 
-  return parseProcessSnapshot(await invoke("get_process_snapshot"));
+  return parseProcessSnapshot(await invoke(command));
+}
+
+export function getProcessSnapshot(): Promise<ProcessSnapshotDto> {
+  return invokeProcessSnapshot("get_process_snapshot");
+}
+
+export function refreshProcessSnapshot(): Promise<ProcessSnapshotDto> {
+  return invokeProcessSnapshot("refresh_process_snapshot");
 }

@@ -18,7 +18,10 @@ fn main() {
 
     let app = tauri::Builder::default()
         .manage(Mutex::new(monitor))
-        .invoke_handler(tauri::generate_handler![commands::get_process_snapshot])
+        .invoke_handler(tauri::generate_handler![
+            commands::get_process_snapshot,
+            commands::refresh_process_snapshot
+        ])
         .setup(move |app| {
             let windows = &app.config().app.windows;
             if windows.len() != 1 || windows[0].label != "main" || windows[0].create {

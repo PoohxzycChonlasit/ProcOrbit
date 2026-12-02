@@ -6,7 +6,7 @@ import { Button } from "../../components/ui/button";
 import { ReloadIcon, SearchIcon } from "../../components/ui/icons";
 import { Input } from "../../components/ui/input";
 import { ProcessInspector } from "../process-inspector/process-inspector";
-import { getProcessSnapshot } from "../../lib/tauri/process-snapshot";
+import { getProcessSnapshot, refreshProcessSnapshot } from "../../lib/tauri/process-snapshot";
 import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-snapshot";
 import { processIdentityKey } from "../../lib/process-presentation";
 import {
@@ -24,7 +24,7 @@ import type { SnapshotLoadError } from "./snapshot-lifecycle";
 
 function errorMessage(error: SnapshotLoadError): string | null {
   if (error === "initial") return "Could not load the process snapshot.";
-  if (error === "refresh") return "Reload failed; the previous snapshot remains visible.";
+  if (error === "refresh") return "Refresh failed; the previous snapshot remains visible.";
   return null;
 }
 
@@ -38,6 +38,7 @@ export function ProcessExplorer() {
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const selectedKeyRef = React.useRef<string | null>(null);
   const requestRef = React.useRef(0);
+  const refreshInFlightRef = React.useRef(false);
   const snapshotTokenRef = React.useRef(0);
   const [snapshotToken, setSnapshotToken] = React.useState(0);
   const [compact, setCompact] = React.useState(false);
@@ -53,12 +54,19 @@ export function ProcessExplorer() {
     setSelectedKey(key);
   }, []);
 
-  const loadSnapshot = React.useCallback(async () => {
+  const loadSnapshot = React.useCallback(async (kind: "passive" | "refresh") => {
+    if (kind === "refresh") {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+    }
+
     const requestId = ++requestRef.current;
     dispatch({ type: "started", requestId });
 
     try {
-      const nextSnapshot = await getProcessSnapshot();
+      const nextSnapshot = await (kind === "refresh"
+        ? refreshProcessSnapshot()
+        : getProcessSnapshot());
       if (requestId !== requestRef.current) return;
 
       const nextToken = ++snapshotTokenRef.current;
@@ -76,11 +84,13 @@ export function ProcessExplorer() {
     } catch {
       if (requestId !== requestRef.current) return;
       dispatch({ type: "failed", requestId });
+    } finally {
+      if (kind === "refresh") refreshInFlightRef.current = false;
     }
   }, [updateSelectedKey]);
 
   React.useEffect(() => {
-    void loadSnapshot();
+    void loadSnapshot("passive");
     return () => {
       requestRef.current += 1;
     };
@@ -187,9 +197,9 @@ export function ProcessExplorer() {
               aria-label="Search process name or PID"
             />
           </label>
-          <Button onClick={() => void loadSnapshot()} disabled={busy} aria-label="Reload snapshot">
+          <Button onClick={() => void loadSnapshot("refresh")} disabled={busy} aria-label="Refresh snapshot">
             <ReloadIcon className="icon-size" />
-            <span>Reload snapshot</span>
+            <span>Refresh snapshot</span>
           </Button>
         </div>
       </header>

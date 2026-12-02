@@ -561,6 +561,7 @@ impl WindowsApi for SystemWindowsApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use procorbit_core::ProcessApplication;
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -744,11 +745,150 @@ mod tests {
         collect_scan(api, ClockDomainId::new(17))
     }
 
+    struct FakeAdapterSource(FakeApi);
+
+    impl ProcessSource for FakeAdapterSource {
+        type Error = WindowsProcessSourceError;
+
+        fn scan(&mut self) -> Result<ProcessScan, Self::Error> {
+            scan(&mut self.0)
+        }
+    }
+
     fn measured_cpu(process: &ProcessObservation) -> CpuCounterSample {
         *process
             .cpu_counter()
             .value()
             .expect("CPU counter should be measured")
+    }
+
+    #[test]
+    fn injected_windows_adapter_observations_flow_through_core_refresh_and_lifetime_rules() {
+        let denied = ApiFailure {
+            kind: ApiFailureKind::AccessDenied,
+            code: ERROR_ACCESS_DENIED,
+        };
+        let mut api = FakeApi::new([
+            EnumerationStep::Pids(vec![42, 43]),
+            EnumerationStep::Fail(ApiFailure::invalid_reading()),
+            EnumerationStep::Pids(vec![42]),
+            EnumerationStep::Pids(vec![42]),
+            EnumerationStep::Pids(vec![42]),
+        ]);
+        let mut process = FakeProcess::readable(times(100, 0, 0), memory(0, 12), "fixture.exe");
+        process.times.extend([
+            Ok(times(100, 25_000_000, 0)),
+            Ok(times(101, 0, 0)),
+            Ok(times(101, 25_000_000, 0)),
+        ]);
+        process
+            .memory
+            .extend([Ok(memory(10, 14)), Ok(memory(20, 24)), Ok(memory(30, 34))]);
+        api.add_process(42, process);
+        api.add_process(
+            43,
+            FakeProcess {
+                open: Some(Err(denied)),
+                times: VecDeque::new(),
+                memory: VecDeque::new(),
+                name: None,
+            },
+        );
+        api.cpu_counts = VecDeque::from([2, 2, 2, 2]);
+        api.monotonic = VecDeque::from([
+            Some(1_000_000_000),
+            Some(6_000_000_000),
+            Some(11_000_000_000),
+            Some(16_000_000_000),
+        ]);
+        let mut application = ProcessApplication::new(FakeAdapterSource(api));
+
+        let first = application
+            .refresh()
+            .expect("first fake adapter scan succeeds");
+        assert_eq!(first.sequence(), 1);
+        assert!(first.is_complete());
+        let initial = first
+            .processes()
+            .iter()
+            .find(|row| row.identity().pid() == 42)
+            .unwrap();
+        assert_eq!(initial.identity().started_at_filetime_ticks(), Some(100));
+        assert_eq!(initial.cpu().value(), None);
+        assert_eq!(
+            initial.cpu().status(),
+            Some(MetricStatus::WaitingForSecondSample)
+        );
+        assert_eq!(initial.memory_rss().value().unwrap().value(), 0);
+        assert_eq!(initial.memory_private_commit().value().unwrap().value(), 12);
+        assert_eq!(
+            initial.memory_private_working_set().status(),
+            Some(MetricStatus::Unavailable)
+        );
+
+        let denied_row = first
+            .processes()
+            .iter()
+            .find(|row| row.identity().pid() == 43)
+            .unwrap();
+        assert!(!denied_row.identity().is_verified());
+        assert_eq!(denied_row.cpu().status(), Some(MetricStatus::AccessDenied));
+        assert_eq!(
+            denied_row.memory_rss().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(
+            denied_row.memory_private_working_set().status(),
+            Some(MetricStatus::Unavailable)
+        );
+
+        let failure = application
+            .refresh()
+            .err()
+            .expect("enumeration failure reaches the core");
+        assert!(failure.to_string().contains("process source failed"));
+        assert_eq!(application.state().snapshot().unwrap().sequence(), 1);
+
+        let second = application
+            .refresh()
+            .expect("same lifetime recovers after source failure");
+        assert_eq!(second.sequence(), 2);
+        let recovered = second
+            .processes()
+            .iter()
+            .find(|row| row.identity().pid() == 42)
+            .unwrap();
+        assert_eq!(recovered.cpu().value().unwrap().utilization().value(), 25.0);
+
+        let reused = application
+            .refresh()
+            .expect("PID reuse is a successful new lifetime");
+        assert_eq!(reused.sequence(), 3);
+        let new_lifetime = reused
+            .processes()
+            .iter()
+            .find(|row| row.identity().pid() == 42)
+            .unwrap();
+        assert_eq!(
+            new_lifetime.identity().started_at_filetime_ticks(),
+            Some(101)
+        );
+        assert_eq!(new_lifetime.cpu().value(), None);
+        assert_eq!(
+            new_lifetime.cpu().status(),
+            Some(MetricStatus::WaitingForSecondSample)
+        );
+
+        let measured_again = application
+            .refresh()
+            .expect("new lifetime establishes its own baseline");
+        assert_eq!(measured_again.sequence(), 4);
+        let current = measured_again
+            .processes()
+            .iter()
+            .find(|row| row.identity().pid() == 42)
+            .unwrap();
+        assert_eq!(current.cpu().value().unwrap().utilization().value(), 25.0);
     }
 
     #[test]

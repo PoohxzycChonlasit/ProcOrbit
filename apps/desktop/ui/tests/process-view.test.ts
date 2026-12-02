@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseProcessSnapshot } from "../lib/tauri/process-snapshot.ts";
+import {
+  getProcessSnapshot,
+  parseProcessSnapshot,
+  refreshProcessSnapshot,
+} from "../lib/tauri/process-snapshot.ts";
 import {
   getMetricTimestampState,
   formatCpuPercent,
-  formatRssMemory,
+  formatMemoryBytes,
   metricTimestampText,
   metricValueText,
+  PRIVATE_COMMIT_LABEL,
+  PRIVATE_WORKING_SET_LABEL,
   RSS_MEMORY_LABEL,
 } from "../lib/metric-presentation.ts";
 import {
@@ -44,6 +50,8 @@ const process = (overrides: Partial<ProcessDto> = {}): ProcessDto => ({
   name: "Fixture Editor",
   cpu: metric(17.5),
   memoryRss: metric(58_720_256),
+  memoryPrivateCommit: metric(34_603_008),
+  memoryPrivateWorkingSet: metric<number>(null, null, "Unavailable"),
   ...overrides,
 });
 
@@ -186,11 +194,14 @@ test("CPU and RSS memory formatters share exact labels and preserve measured zer
   assert.equal(formatCpuPercent(1.25), "1.3%");
   assert.equal(formatCpuPercent(0.01), "<0.1%");
   assert.equal(formatCpuPercent(0.05), "0.1%");
-  assert.equal(formatRssMemory(0), "0.0 MiB");
-  assert.equal(formatRssMemory(1_048_576), "1.0 MiB");
-  assert.equal(formatRssMemory(1), "<0.1 MiB");
-  assert.equal(formatRssMemory(52_429), "0.1 MiB");
-  assert.equal(RSS_MEMORY_LABEL, "Memory (RSS)");
+  assert.equal(formatMemoryBytes(0), "0.0 MiB");
+  assert.equal(formatMemoryBytes(1_048_576), "1.0 MiB");
+  assert.equal(formatMemoryBytes(1), "<0.1 MiB");
+  assert.equal(formatMemoryBytes(52_429), "0.1 MiB");
+  assert.equal(RSS_MEMORY_LABEL, "Working Set / RSS");
+  assert.equal(PRIVATE_COMMIT_LABEL, "Private Commit");
+  assert.equal(PRIVATE_WORKING_SET_LABEL, "Private Working Set");
+  assert.equal(new Set([RSS_MEMORY_LABEL, PRIVATE_COMMIT_LABEL, PRIVATE_WORKING_SET_LABEL]).size, 3);
 });
 
 test("row observation is distinct from metric status", () => {
@@ -198,7 +209,7 @@ test("row observation is distinct from metric status", () => {
   assert.equal(observationText(false), "Retained · stale");
 });
 
-test("IPC decoding preserves FILETIME as a decimal string and keeps timestamp and unit fields", () => {
+test("IPC decoding preserves FILETIME as a decimal string", () => {
   const ticks = "133485408000000001";
   const decoded = parseProcessSnapshot({
     sequence: 2,
@@ -213,6 +224,8 @@ test("IPC decoding preserves FILETIME as a decimal string and keeps timestamp an
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
+      memoryPrivateCommit: { value: 4_194_304, sampledAtUnixMs: 12_000, status: null },
+      memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: 14_000, status: "Access denied" },
     }],
   });
 
@@ -221,7 +234,59 @@ test("IPC decoding preserves FILETIME as a decimal string and keeps timestamp an
   assert.equal(decoded.processes[0]?.startedAtUnixMs, 1_704_067_200_000);
   assert.equal(decoded.processes[0]?.cpu.value, 17.5);
   assert.equal(decoded.processes[0]?.memoryRss.value, 0);
-  assert.equal(decoded.processes[0]?.memoryRss.sampledAtUnixMs, 10_000);
+});
+
+test("IPC decoding keeps RSS, private commit, and private working set values and timestamps distinct", () => {
+  const decoded = parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [{
+      ...process(),
+      memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
+      memoryPrivateCommit: { value: 4_194_304, sampledAtUnixMs: 12_000, status: null },
+      memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: null, status: "Unavailable" },
+    }],
+  });
+
+  const decodedProcess = decoded.processes[0];
+  assert.equal(decodedProcess?.memoryRss.value, 0);
+  assert.equal(decodedProcess?.memoryRss.sampledAtUnixMs, 10_000);
+  assert.equal(decodedProcess?.memoryRss.status, null);
+  assert.equal(decodedProcess?.memoryPrivateCommit.value, 4_194_304);
+  assert.equal(decodedProcess?.memoryPrivateCommit.sampledAtUnixMs, 12_000);
+  assert.equal(decodedProcess?.memoryPrivateCommit.status, null);
+  assert.equal(decodedProcess?.memoryPrivateWorkingSet.value, null);
+  assert.equal(decodedProcess?.memoryPrivateWorkingSet.sampledAtUnixMs, null);
+  assert.equal(decodedProcess?.memoryPrivateWorkingSet.status, "Unavailable");
+});
+
+test("public snapshot functions select passive reads and explicit refresh IPC commands", async () => {
+  const commands: string[] = [];
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      __TAURI__: {
+        core: {
+          invoke: async (command: string) => {
+            commands.push(command);
+            return { sequence: 1, sampledAtUnixMs: 10_000, complete: true, processes: [] };
+          },
+        },
+      },
+    },
+  });
+
+  try {
+    await getProcessSnapshot();
+    await refreshProcessSnapshot();
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+
+  assert.deepEqual(commands, ["get_process_snapshot", "refresh_process_snapshot"]);
 });
 
 test("FILETIME identity validation accepts only canonical in-range decimal strings", () => {
@@ -246,6 +311,8 @@ test("FILETIME identity validation accepts only canonical in-range decimal strin
       name: "FILETIME boundary fixture",
       cpu: { value: 1, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 15_000, status: null },
+      memoryPrivateCommit: { value: 0, sampledAtUnixMs: 15_000, status: null },
+      memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: 15_000, status: "Access denied" },
     })),
   });
 
@@ -265,11 +332,14 @@ test("IPC decoding withholds memory integers outside JavaScript safe precision",
     processes: [{
       ...process(),
       memoryRss: { value: Number.MAX_SAFE_INTEGER + 1, sampledAtUnixMs: 10_000, status: null },
+      memoryPrivateCommit: { value: Number.MAX_SAFE_INTEGER + 1, sampledAtUnixMs: 10_000, status: null },
     }],
   });
 
   assert.equal(decoded.processes[0]?.memoryRss.value, null);
   assert.match(decoded.processes[0]?.memoryRss.precisionIssue ?? "", /safe integer precision/);
+  assert.equal(decoded.processes[0]?.memoryPrivateCommit.value, null);
+  assert.match(decoded.processes[0]?.memoryPrivateCommit.precisionIssue ?? "", /safe integer precision/);
 });
 
 test("IPC decoding withholds CPU values when creation-time identity is missing or invalid", () => {
@@ -288,6 +358,8 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         name: "Missing identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 1_024, sampledAtUnixMs: 14_500, status: null },
+        memoryPrivateCommit: { value: 2_048, sampledAtUnixMs: 14_500, status: null },
+        memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: 14_500, status: "Access denied" },
       },
       {
         pid: 4_300,
@@ -298,6 +370,8 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         name: "Invalid identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 2_048, sampledAtUnixMs: 14_500, status: null },
+        memoryPrivateCommit: { value: 4_096, sampledAtUnixMs: 14_500, status: null },
+        memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: 14_500, status: "Access denied" },
       },
     ],
   });
@@ -308,5 +382,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
     assert.equal(row.cpu.sampledAtUnixMs, 14_500);
     assert.match(row.cpu.integrityIssue ?? "", /identity/i);
     assert.notEqual(row.memoryRss.value, null);
+    assert.notEqual(row.memoryPrivateCommit.value, null);
+    assert.equal(row.memoryPrivateWorkingSet.value, null);
   }
 });

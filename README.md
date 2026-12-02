@@ -105,9 +105,11 @@ The frontend lives in `apps/desktop/ui`; its static export is written to
 `apps/desktop/ui/out` and embedded by the Tauri fixture. From that directory,
 run `npm ci` once when setting up the local environment, then use
 `npm run typecheck`, `npm test`, and `npm run tauri:build`. The Tauri build
-script exports the frontend before compiling the fixture crate. This UI calls
-only the read-only fixture snapshot command and does not establish native
-Windows acceptance or live-process behavior.
+script exports the frontend before compiling the fixture crate. The UI passively
+reads the last accepted fixture snapshot and offers an explicit refresh that
+consumes one deterministic synthetic observation. Both commands remain
+disconnected from the Windows source and do not establish native Windows
+acceptance or live-process behavior.
 
 See [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md)
 for repository guidance and the current runtime/testability boundaries.

@@ -14,7 +14,7 @@ import {
 } from "../../components/ui/table";
 import {
   formatCpuPercent,
-  formatRssMemory,
+  formatMemoryBytes,
   RSS_MEMORY_LABEL,
 } from "../../lib/metric-presentation";
 import { observationText, processIdentityKey } from "../../lib/process-presentation";
@@ -115,7 +115,7 @@ function ProcessRow({
           compact
           metric={process.memoryRss}
           snapshotAtUnixMs={snapshot.sampledAtUnixMs}
-          formatValue={formatRssMemory}
+          formatValue={formatMemoryBytes}
         />
       </TableCell>
       <TableCell className="observation-cell">

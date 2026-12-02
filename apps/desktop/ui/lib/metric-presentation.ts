@@ -1,6 +1,8 @@
 import type { MetricDto } from "./tauri/process-snapshot";
 
-export const RSS_MEMORY_LABEL = "Memory (RSS)";
+export const RSS_MEMORY_LABEL = "Working Set / RSS";
+export const PRIVATE_COMMIT_LABEL = "Private Commit";
+export const PRIVATE_WORKING_SET_LABEL = "Private Working Set";
 
 const resourceValueFormatter = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 1,
@@ -12,7 +14,7 @@ export function formatCpuPercent(value: number): string {
   return `${resourceValueFormatter.format(value)}%`;
 }
 
-export function formatRssMemory(bytes: number): string {
+export function formatMemoryBytes(bytes: number): string {
   const mebibytes = bytes / (1024 * 1024);
   if (mebibytes > 0 && mebibytes < 0.05) return "<0.1 MiB";
   return `${resourceValueFormatter.format(mebibytes)} MiB`;
