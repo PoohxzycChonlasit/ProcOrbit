@@ -68,6 +68,170 @@ export interface ProcessNameGroup {
   readonly processes: readonly ProcessDto[];
 }
 
+export type RelationshipDisplayState = "exact" | "candidate" | "noParent" | "noEvidence" | "stale" | "unresolved";
+
+export interface ProcessHierarchyNode {
+  readonly process: ProcessDto;
+  readonly key: string;
+  readonly depth: number;
+  readonly contextOnly: boolean;
+  readonly relationshipState: RelationshipDisplayState;
+  readonly parent: ProcessDto | null;
+  readonly children: readonly ProcessHierarchyNode[];
+}
+
+function exactIdentityKey(pid: number, ticks: string): string {
+  return `pid:${pid}:filetime:${ticks}`;
+}
+
+function isCurrentExactRelationship(
+  process: ProcessDto,
+  byIdentity: ReadonlyMap<string, ProcessDto>,
+): ProcessDto | null {
+  const relationship = process.relationship;
+  if (relationship.kind !== "resolved" || !process.observedInSnapshot || !process.identityVerified) return null;
+  const childTicks = process.startedAtFiletimeTicks;
+  const parentTicks = relationship.parent.startedAtFiletimeTicks;
+  if (!childTicks || !parentTicks || process.pid === relationship.parent.pid) return null;
+  const parent = byIdentity.get(exactIdentityKey(relationship.parent.pid, parentTicks));
+  if (!parent || !parent.observedInSnapshot || !parent.identityVerified) return null;
+  if (parent.startedAtFiletimeTicks !== parentTicks || childTicks === parentTicks) return null;
+  return parent;
+}
+
+function relationshipDisplayState(
+  process: ProcessDto,
+  parent: ProcessDto | null,
+): RelationshipDisplayState {
+  if (!process.observedInSnapshot || process.relationship.kind === "notObserved") return "stale";
+  if (parent) return "exact";
+  switch (process.relationship.kind) {
+    case "resolved":
+    case "unresolved":
+      return "unresolved";
+    case "candidate":
+      return "candidate";
+    case "noParent":
+      return "noParent";
+    case "noEvidence":
+      return "noEvidence";
+  }
+}
+
+/**
+ * Arrange Rust-resolved identity edges for display. This only validates that
+ * a resolved edge still names an observed exact lifetime in this snapshot;
+ * it never resolves a PID, name, or tentative candidate into ancestry.
+ */
+export function buildProcessHierarchy(
+  allProcesses: readonly ProcessDto[],
+  matchingProcesses: readonly ProcessDto[],
+  snapshotToken: number,
+  sort: ProcessSort,
+): ProcessHierarchyNode[] {
+  const byIdentity = new Map<string, ProcessDto>();
+  for (const process of allProcesses) {
+    if (process.identityVerified && process.startedAtFiletimeTicks) {
+      byIdentity.set(exactIdentityKey(process.pid, process.startedAtFiletimeTicks), process);
+    }
+  }
+
+  const parentByKey = new Map<string, ProcessDto>();
+  for (const process of allProcesses) {
+    const key = processIdentityKey(process, snapshotToken);
+    const parent = isCurrentExactRelationship(process, byIdentity);
+    if (parent) parentByKey.set(key, parent);
+  }
+
+  // Rust rejects cycles; this second check prevents a malformed IPC payload
+  // from becoming a cyclic view if that contract is ever violated.
+  const cyclicKeys = new Set<string>();
+  for (const start of parentByKey.keys()) {
+    const path: string[] = [];
+    const indexByKey = new Map<string, number>();
+    let current: string | undefined = start;
+    while (current && parentByKey.has(current)) {
+      const prior = indexByKey.get(current);
+      if (prior !== undefined) {
+        for (const key of path.slice(prior)) cyclicKeys.add(key);
+        break;
+      }
+      indexByKey.set(current, path.length);
+      path.push(current);
+      const parent = parentByKey.get(current);
+      current = parent ? processIdentityKey(parent, snapshotToken) : undefined;
+    }
+  }
+  for (const key of cyclicKeys) parentByKey.delete(key);
+
+  const matchingKeys = new Set(matchingProcesses.map((process) => processIdentityKey(process, snapshotToken)));
+  const includedKeys = new Set(matchingKeys);
+  for (const key of matchingKeys) {
+    let cursor = key;
+    const visited = new Set<string>();
+    while (parentByKey.has(cursor) && !visited.has(cursor)) {
+      visited.add(cursor);
+      const parent = parentByKey.get(cursor);
+      if (!parent) break;
+      cursor = processIdentityKey(parent, snapshotToken);
+      includedKeys.add(cursor);
+    }
+  }
+
+  const childrenByParent = new Map<string, ProcessDto[]>();
+  for (const process of allProcesses) {
+    const key = processIdentityKey(process, snapshotToken);
+    if (!includedKeys.has(key)) continue;
+    const parent = parentByKey.get(key);
+    if (!parent) continue;
+    const parentKey = processIdentityKey(parent, snapshotToken);
+    if (!includedKeys.has(parentKey)) continue;
+    const children = childrenByParent.get(parentKey) ?? [];
+    children.push(process);
+    childrenByParent.set(parentKey, children);
+  }
+
+  const ordered = sortProcesses(
+    allProcesses.filter((process) => includedKeys.has(processIdentityKey(process, snapshotToken))),
+    sort,
+  );
+  const roots = ordered.filter((process) => !parentByKey.has(processIdentityKey(process, snapshotToken)));
+  const buildNode = (process: ProcessDto, depth: number, visited: Set<string>): ProcessHierarchyNode => {
+    const key = processIdentityKey(process, snapshotToken);
+    const nextVisited = new Set(visited).add(key);
+    const parent = parentByKey.get(key) ?? null;
+    const children = sortProcesses(childrenByParent.get(key) ?? [], sort)
+      .filter((child) => !nextVisited.has(processIdentityKey(child, snapshotToken)))
+      .map((child) => buildNode(child, depth + 1, nextVisited));
+    return {
+      process,
+      key,
+      depth,
+      contextOnly: !matchingKeys.has(key),
+      relationshipState: relationshipDisplayState(process, parent),
+      parent,
+      children,
+    };
+  };
+
+  return roots.map((root) => buildNode(root, 0, new Set()));
+}
+
+export function flattenProcessHierarchy(
+  roots: readonly ProcessHierarchyNode[],
+  collapsedKeys: ReadonlySet<string>,
+): ProcessHierarchyNode[] {
+  const rows: ProcessHierarchyNode[] = [];
+  const visit = (node: ProcessHierarchyNode) => {
+    rows.push(node);
+    if (collapsedKeys.has(node.key)) return;
+    for (const child of node.children) visit(child);
+  };
+  roots.forEach(visit);
+  return rows;
+}
+
+
 export function groupProcessesByName(processes: readonly ProcessDto[]): ProcessNameGroup[] {
   const groups = new Map<string, { label: string; processes: ProcessDto[] }>();
   let unnamedIndex = 0;

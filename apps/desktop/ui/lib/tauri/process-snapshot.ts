@@ -1,4 +1,4 @@
-import { verifiedFiletimeTicks } from "../process-identity.ts";
+import { canonicalFiletimeTicks, verifiedFiletimeTicks } from "../process-identity.ts";
 
 export interface MetricDto<T> {
   readonly value: T | null;
@@ -8,12 +8,49 @@ export interface MetricDto<T> {
   readonly integrityIssue?: string;
 }
 
+export interface ProcessIdentityReferenceDto {
+  readonly pid: number;
+  /** Exact Windows FILETIME creation ticks, kept as a decimal string. */
+  readonly startedAtFiletimeTicks: string | null;
+}
+
+export type ParentResolutionReason =
+  | "SelfReference"
+  | "ParentNotFound"
+  | "ParentIdentityUnavailable"
+  | "ChildIdentityUnverified"
+  | "ParentIdentityUnverified"
+  | "ParentStartedAfterChild"
+  | "ParentStartOrderAmbiguous"
+  | "ParentIdentityMismatch"
+  | "CycleRejected";
+
+export type ProcessRelationshipDto =
+  | { readonly kind: "resolved"; readonly parent: ProcessIdentityReferenceDto }
+  | { readonly kind: "candidate"; readonly parent: ProcessIdentityReferenceDto }
+  | { readonly kind: "noParent" }
+  | { readonly kind: "noEvidence" }
+  | {
+      readonly kind: "notObserved";
+      readonly reason: "ChildNotObserved" | "ParentNotObserved";
+      readonly parentPid?: number;
+    }
+  | {
+      readonly kind: "unresolved";
+      readonly reason: ParentResolutionReason;
+      readonly parentPid?: number;
+      readonly parent?: ProcessIdentityReferenceDto;
+      readonly expectedParent?: ProcessIdentityReferenceDto;
+      readonly observedParent?: ProcessIdentityReferenceDto;
+    };
+
 export interface ProcessDto {
   readonly pid: number;
   readonly startedAtFiletimeTicks: string | null;
   readonly startedAtUnixMs: number | null;
   readonly identityVerified: boolean;
   readonly observedInSnapshot: boolean;
+  readonly relationship: ProcessRelationshipDto;
   readonly name: string | null;
   readonly cpu: MetricDto<number>;
   readonly memoryRss: MetricDto<number>;
@@ -83,6 +120,77 @@ function parseMetric(value: unknown, kind: "cpu" | "memory"): MetricDto<number> 
   };
 }
 
+const relationshipReasons = new Set<ParentResolutionReason>([
+  "SelfReference",
+  "ParentNotFound",
+  "ParentIdentityUnavailable",
+  "ChildIdentityUnverified",
+  "ParentIdentityUnverified",
+  "ParentStartedAfterChild",
+  "ParentStartOrderAmbiguous",
+  "ParentIdentityMismatch",
+  "CycleRejected",
+]);
+
+function parseIdentityReference(value: unknown, exact: boolean): ProcessIdentityReferenceDto {
+  if (!isRecord(value) || !Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
+    throw new Error("Snapshot contains an invalid relationship identity.");
+  }
+  const ticks = value.startedAtFiletimeTicks === null
+    ? null
+    : canonicalFiletimeTicks(value.startedAtFiletimeTicks);
+  if (value.startedAtFiletimeTicks !== null && ticks === null) {
+    throw new Error("Snapshot contains invalid relationship creation-time ticks.");
+  }
+  if (exact && ticks === null) {
+    throw new Error("Exact relationship identity has no verified creation time.");
+  }
+  return { pid: value.pid as number, startedAtFiletimeTicks: ticks };
+}
+
+function parseProcessRelationship(value: unknown): ProcessRelationshipDto {
+  if (!isRecord(value) || typeof value.kind !== "string") {
+    throw new Error("Snapshot contains an invalid parent relationship.");
+  }
+  if (value.kind === "resolved" || value.kind === "candidate") {
+    return { kind: value.kind, parent: parseIdentityReference(value.parent, true) };
+  }
+  if (value.kind === "noParent" || value.kind === "noEvidence") return { kind: value.kind };
+  if (value.kind === "notObserved") {
+    if (value.reason !== "ChildNotObserved" && value.reason !== "ParentNotObserved") {
+      throw new Error("Snapshot contains an invalid not-observed relationship reason.");
+    }
+    if (value.parentPid !== undefined &&
+        (!Number.isSafeInteger(value.parentPid) || (value.parentPid as number) <= 0)) {
+      throw new Error("Snapshot contains an invalid parent process ID.");
+    }
+    return {
+      kind: "notObserved",
+      reason: value.reason,
+      ...(value.parentPid === undefined ? {} : { parentPid: value.parentPid as number }),
+    };
+  }
+  if (value.kind === "unresolved" && relationshipReasons.has(value.reason as ParentResolutionReason)) {
+    const optionalPid = value.parentPid === undefined
+      ? {}
+      : Number.isSafeInteger(value.parentPid) && (value.parentPid as number) > 0
+        ? { parentPid: value.parentPid as number }
+        : null;
+    if (optionalPid === null) throw new Error("Snapshot contains an invalid parent process ID.");
+    const optionalIdentity = (key: "parent" | "expectedParent" | "observedParent") =>
+      value[key] === undefined ? {} : { [key]: parseIdentityReference(value[key], false) };
+    return {
+      kind: "unresolved",
+      reason: value.reason as ParentResolutionReason,
+      ...optionalPid,
+      ...optionalIdentity("parent"),
+      ...optionalIdentity("expectedParent"),
+      ...optionalIdentity("observedParent"),
+    };
+  }
+  throw new Error("Snapshot contains an unknown parent relationship kind.");
+}
+
 function parseProcess(value: unknown): ProcessDto {
   if (!isRecord(value)) throw new Error("Snapshot contains an invalid process record.");
   if (!Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
@@ -108,6 +216,7 @@ function parseProcess(value: unknown): ProcessDto {
     startedAtUnixMs: numberOrInvalid(value.startedAtUnixMs),
     identityVerified,
     observedInSnapshot: value.observedInSnapshot === true,
+    relationship: parseProcessRelationship(value.relationship),
     name: typeof value.name === "string" ? value.name : null,
     cpu,
     memoryRss: parseMetric(value.memoryRss, "memory"),

@@ -48,6 +48,8 @@ export function ProcessExplorer() {
   const [observationFilter, setObservationFilter] = React.useState<ObservationFilter>("all");
   const [readingFilter, setReadingFilter] = React.useState<ReadingFilter>("all");
   const [groupByName, setGroupByName] = React.useState(false);
+  const [hierarchyMode, setHierarchyMode] = React.useState(true);
+  const [collapsedKeys, setCollapsedKeys] = React.useState<ReadonlySet<string>>(() => new Set());
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const selectedKeyRef = React.useRef<string | null>(null);
   const requestRef = React.useRef(0);
@@ -166,6 +168,9 @@ export function ProcessExplorer() {
       sort,
     );
   }, [observationFilter, query, readingFilter, snapshot, sort]);
+  const forceExpand = query.trim().length > 0
+    || observationFilter !== "all"
+    || readingFilter !== "all";
   const maximumCpu = snapshot
     ? maximumReadableMetric(snapshot.processes, "cpu", snapshot.sampledAtUnixMs)
     : null;
@@ -191,6 +196,15 @@ export function ProcessExplorer() {
   const registerButton = (key: string, button: HTMLButtonElement | null) => {
     if (button) processButtons.current.set(key, button);
     else processButtons.current.delete(key);
+  };
+
+  const toggleCollapse = (key: string) => {
+    setCollapsedKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   };
 
   const busy = lifecycle.status === "loading" || lifecycle.status === "refreshing";
@@ -262,7 +276,7 @@ export function ProcessExplorer() {
             <>
               <div className="list-heading">
                 <h2>Processes</h2>
-                <span className="result-count">{visibleProcesses.length} of {snapshot.processes.length} snapshot rows</span>
+                <span className="result-count">{visibleProcesses.length} matching of {snapshot.processes.length} snapshot rows</span>
               </div>
               <div className="process-controls" role="group" aria-label="Process view controls">
                 <label className="filter-control">
@@ -286,18 +300,44 @@ export function ProcessExplorer() {
                     <option value="unavailable">Unavailable / invalid (CPU, RSS, commit)</option>
                   </select>
                 </label>
-                <Button
-                  className="group-toggle"
-                  variant="quiet"
-                  aria-pressed={groupByName}
-                  onClick={() => setGroupByName((value) => !value)}
-                >
-                  {groupByName ? "Ungroup names" : "Group by process name"}
-                </Button>
+                <div className="process-view-mode" role="group" aria-label="Process display mode">
+                  <Button
+                    className="group-toggle"
+                    variant="quiet"
+                    aria-pressed={!hierarchyMode && !groupByName}
+                    onClick={() => {
+                      setHierarchyMode(false);
+                      setGroupByName(false);
+                    }}
+                  >List</Button>
+                  <Button
+                    className="group-toggle"
+                    variant="quiet"
+                    aria-pressed={hierarchyMode}
+                    onClick={() => {
+                      setHierarchyMode(true);
+                      setGroupByName(false);
+                    }}
+                  >Relationships</Button>
+                  <Button
+                    className="group-toggle"
+                    variant="quiet"
+                    aria-pressed={groupByName}
+                    onClick={() => {
+                      setGroupByName(true);
+                      setHierarchyMode(false);
+                    }}
+                  >Group names</Button>
+                </div>
               </div>
               {groupByName && (
                 <p className="grouping-note">
                   Display-name grouping only. Matching names do not verify a shared application or process relationship.
+                </p>
+              )}
+              {hierarchyMode && (
+                <p className="grouping-note hierarchy-note">
+                  Only exact parent identities observed in this snapshot are nested. PID-only candidates, unknown evidence, and retained rows stay separate.
                 </p>
               )}
               {visibleProcesses.length === 0 ? (
@@ -313,11 +353,15 @@ export function ProcessExplorer() {
                   selectedKey={selectedKey}
                   sort={sort}
                   groupByName={groupByName}
+                  hierarchy={hierarchyMode}
+                  collapsedKeys={collapsedKeys}
+                  forceExpand={forceExpand}
                   maximumCpu={maximumCpu}
                   maximumMemory={maximumMemory}
                   onSort={onSort}
                   onSelect={(process) => onSelect(process)}
                   registerButton={registerButton}
+                  onToggleCollapse={toggleCollapse}
                 />
               )}
             </>
@@ -326,6 +370,7 @@ export function ProcessExplorer() {
 
         <ProcessInspector
           process={selectedProcess}
+          processes={snapshot?.processes ?? []}
           snapshotAtUnixMs={snapshot?.sampledAtUnixMs ?? Number.NaN}
           compact={compact}
           closeButtonRef={closeButton}

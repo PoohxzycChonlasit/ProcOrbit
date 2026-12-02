@@ -448,11 +448,17 @@ button:disabled {
 
 .group-toggle {
   min-height: 32px;
-  margin-left: auto;
   padding: 0 9px;
   border: 1px solid var(--border-control);
   border-radius: 6px;
   font-size: 11px;
+}
+
+.process-view-mode {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-left: auto;
 }
 
 .group-toggle[aria-pressed="true"] {
@@ -467,6 +473,10 @@ button:disabled {
   color: var(--muted);
   font-size: 10px;
   line-height: 1.4;
+}
+
+.hierarchy-note {
+  color: var(--text-secondary);
 }
 
 .list-heading h2,
@@ -610,6 +620,41 @@ button:disabled {
   min-width: 230px;
 }
 
+.process-name-layout {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.tree-disclosure,
+.tree-disclosure-spacer {
+  display: inline-grid;
+  width: 22px;
+  min-width: 22px;
+  height: 28px;
+  flex: 0 0 22px;
+  place-items: center;
+}
+
+.tree-disclosure {
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.tree-disclosure:hover {
+  background: var(--surface-hover);
+}
+
+.tree-disclosure:focus-visible,
+.process-select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .process-select {
   display: flex;
   width: 100%;
@@ -623,6 +668,25 @@ button:disabled {
   background: transparent;
   color: inherit;
   text-align: left;
+}
+
+.relationship-row-label {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relationship-candidate {
+  color: var(--status-warning);
+}
+
+.relationship-stale,
+.relationship-unresolved {
+  color: var(--status-error);
 }
 
 .process-name {
@@ -976,7 +1040,117 @@ button:disabled {
 
   .group-toggle {
     align-self: flex-end;
+  }
+
+  .process-view-mode {
+    width: 100%;
+    justify-content: flex-end;
+    margin-left: 0;
+  }
+}
+
+@media (max-height: 560px) {
+  .process-explorer-page {
+    gap: 6px;
+    padding: 8px 12px 5px;
+  }
+
+  .page-header {
+    min-height: 28px;
+    align-items: center;
+    flex-direction: row;
+    gap: 10px;
+  }
+
+  .page-header h1 {
+    font-size: 19px;
+  }
+
+  .page-subtitle {
+    display: none;
+  }
+
+  .fixture-badge {
+    min-height: 19px;
+    font-size: 9px;
+  }
+
+  .page-actions {
+    width: auto;
+    flex: 0 0 auto;
+    gap: 6px;
+  }
+
+  .search-control {
+    width: min(200px, 30vw);
+    flex: 0 1 200px;
+  }
+
+  .page-actions > button span {
+    display: none;
+  }
+
+  .snapshot-banner {
+    min-height: 27px;
+    padding: 4px 8px;
+  }
+
+  .list-heading {
+    min-height: 36px;
+    padding-inline: 10px;
+  }
+
+  .process-controls {
+    min-height: 0;
+    gap: 5px 8px;
+    padding: 4px 8px;
+  }
+
+  .filter-control {
+    min-height: 27px;
+    align-items: center;
+    flex-direction: row;
+    gap: 5px;
+    font-size: 10px;
+  }
+
+  .filter-control select {
+    min-width: 104px;
+    height: 27px;
+  }
+
+  .process-view-mode {
+    width: auto;
     margin-left: auto;
+  }
+
+  .group-toggle {
+    min-height: 27px;
+    padding-inline: 7px;
+  }
+
+  .grouping-note {
+    overflow: hidden;
+    padding: 4px 8px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .page-footer {
+    display: none;
+  }
+
+  .process-workspace {
+    gap: 6px;
+  }
+
+  .table-head {
+    height: 30px;
+    padding-inline: 8px;
+  }
+
+  .table-cell {
+    padding: 6px 8px;
   }
 }
 
@@ -988,5 +1162,34 @@ button:disabled {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+@media (max-width: 880px) {
+  .process-table {
+    min-width: 0;
+  }
+
+  .process-name-cell {
+    min-width: 150px;
+  }
+
+  .table-cell,
+  .table-head {
+    padding-inline: 6px;
+  }
+
+  .measurement-compact {
+    min-width: 76px;
+  }
+
+  .observation-cell {
+    min-width: 78px;
+    white-space: normal;
+  }
+
+  .observation-label {
+    display: block;
+    overflow-wrap: anywhere;
   }
 }

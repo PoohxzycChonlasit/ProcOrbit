@@ -22,6 +22,7 @@ import {
 } from "../lib/process-presentation.ts";
 import {
   filterProcesses,
+  buildProcessHierarchy,
   groupProcessesByName,
   hasUnavailableReading,
   maximumReadableMetric,
@@ -50,12 +51,100 @@ const process = (overrides: Partial<ProcessDto> = {}): ProcessDto => ({
   startedAtUnixMs: 1_704_067_200_000,
   identityVerified: true,
   observedInSnapshot: true,
+  relationship: { kind: "noEvidence" },
   name: "Fixture Editor",
   cpu: metric(17.5),
   memoryRss: metric(58_720_256),
   memoryPrivateCommit: metric(34_603_008),
   memoryPrivateWorkingSet: metric<number>(null, null, "Unavailable"),
   ...overrides,
+});
+
+const exactParent = (pid: number, startedAtFiletimeTicks: string) => ({
+  pid,
+  startedAtFiletimeTicks,
+});
+
+test("relationship hierarchy nests only exact observed lifetime links", () => {
+  const editor = process({
+    pid: 4_200,
+    relationship: { kind: "noParent" },
+  });
+  const worker = process({
+    pid: 4_300,
+    startedAtFiletimeTicks: "133485408000000002",
+    name: "Fixture Worker",
+    relationship: { kind: "resolved", parent: exactParent(4_200, "133485408000000001") },
+  });
+  const candidate = process({
+    pid: 4_400,
+    startedAtFiletimeTicks: "133485408000000003",
+    name: "Fixture Candidate",
+    relationship: { kind: "candidate", parent: exactParent(4_200, "133485408000000001") },
+  });
+  const stale = process({
+    pid: 4_500,
+    startedAtFiletimeTicks: "133485408000000004",
+    observedInSnapshot: false,
+    relationship: { kind: "notObserved", reason: "ChildNotObserved" },
+  });
+  const rows = [candidate, stale, worker, editor];
+  const tree = buildProcessHierarchy(rows, rows, 1, { field: "pid", direction: "asc" });
+
+  assert.deepEqual(tree.map((node) => node.process.pid), [4_200, 4_400, 4_500]);
+  assert.equal(tree[0]?.children[0]?.process.pid, 4_300);
+  assert.equal(tree[0]?.children[0]?.depth, 1);
+  assert.equal(tree[1]?.children.length, 0, "PID-only candidates must remain detached");
+  assert.equal(tree[2]?.children.length, 0, "retained rows must remain detached");
+});
+
+test("hierarchy filtering preserves exact ancestors as context and stable sibling sorting", () => {
+  const parent = process({ pid: 4_200, relationship: { kind: "noParent" } });
+  const matchingChild = process({
+    pid: 4_300,
+    startedAtFiletimeTicks: "133485408000000002",
+    name: "Needle worker",
+    relationship: { kind: "resolved", parent: exactParent(4_200, "133485408000000001") },
+  });
+  const sibling = process({
+    pid: 4_250,
+    startedAtFiletimeTicks: "133485408000000003",
+    relationship: { kind: "resolved", parent: exactParent(4_200, "133485408000000001") },
+  });
+  const rows = [matchingChild, parent, sibling];
+  const matches = filterProcesses(rows, "needle");
+  const tree = buildProcessHierarchy(rows, matches, 1, { field: "pid", direction: "asc" });
+
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0]?.process.pid, 4_200);
+  assert.equal(tree[0]?.contextOnly, true);
+  assert.deepEqual(tree[0]?.children.map((node) => [node.process.pid, node.contextOnly]), [[4_300, false]]);
+
+  const allRowsTree = buildProcessHierarchy(rows, rows, 1, { field: "pid", direction: "asc" });
+  assert.deepEqual(allRowsTree[0]?.children.map((node) => node.process.pid), [4_250, 4_300]);
+});
+
+test("malformed or mismatched relationship references never create hierarchy edges", () => {
+  const parent = process({ pid: 4_200, relationship: { kind: "noParent" } });
+  const wrongLifetime = process({
+    pid: 4_300,
+    startedAtFiletimeTicks: "133485408000000002",
+    relationship: { kind: "resolved", parent: exactParent(4_200, "133485408000000009") },
+  });
+  const childWithUnverifiedIdentity = process({
+    pid: 4_400,
+    identityVerified: false,
+    startedAtFiletimeTicks: null,
+    relationship: { kind: "resolved", parent: exactParent(4_200, "133485408000000001") },
+  });
+  const tree = buildProcessHierarchy(
+    [parent, wrongLifetime, childWithUnverifiedIdentity],
+    [parent, wrongLifetime, childWithUnverifiedIdentity],
+    1,
+    { field: "pid", direction: "asc" },
+  );
+
+  assert.ok(tree.every((node) => node.children.length === 0));
 });
 
 const snapshot = (processes: ProcessDto[], sequence = 2): ProcessSnapshotDto => ({
@@ -253,6 +342,7 @@ test("IPC decoding preserves FILETIME as a decimal string", () => {
       startedAtUnixMs: 1_704_067_200_000,
       identityVerified: true,
       observedInSnapshot: true,
+      relationship: { kind: "noParent" },
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
@@ -266,6 +356,52 @@ test("IPC decoding preserves FILETIME as a decimal string", () => {
   assert.equal(decoded.processes[0]?.startedAtUnixMs, 1_704_067_200_000);
   assert.equal(decoded.processes[0]?.cpu.value, 17.5);
   assert.equal(decoded.processes[0]?.memoryRss.value, 0);
+});
+
+test("IPC relationship decoding preserves exact ticks and keeps tentative candidates typed", () => {
+  const parentTicks = "133485408000000001";
+  const child = process({
+    pid: 4_300,
+    startedAtFiletimeTicks: "133485408000000002",
+    relationship: { kind: "resolved", parent: exactParent(4_200, parentTicks) },
+  });
+  const candidate = process({
+    pid: 4_400,
+    startedAtFiletimeTicks: "133485408000000003",
+    relationship: { kind: "candidate", parent: exactParent(4_200, parentTicks) },
+  });
+  const decoded = parseProcessSnapshot({
+    sequence: 2,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [child, candidate],
+  });
+
+  assert.deepEqual(decoded.processes[0]?.relationship, {
+    kind: "resolved",
+    parent: { pid: 4_200, startedAtFiletimeTicks: parentTicks },
+  });
+  assert.deepEqual(decoded.processes[1]?.relationship, {
+    kind: "candidate",
+    parent: { pid: 4_200, startedAtFiletimeTicks: parentTicks },
+  });
+  assert.equal(typeof decoded.processes[0]?.relationship.kind, "string");
+  assert.notEqual(decoded.processes[0]?.relationship.kind, decoded.processes[1]?.relationship.kind);
+});
+
+test("IPC decoding rejects malformed exact parent identities and unknown relationship variants", () => {
+  const base = process();
+  for (const relationship of [
+    { kind: "resolved", parent: { pid: 4_200, startedAtFiletimeTicks: 133485408000000001 } },
+    { kind: "futureVariant" },
+  ]) {
+    assert.throws(() => parseProcessSnapshot({
+      sequence: 1,
+      sampledAtUnixMs: 15_000,
+      complete: true,
+      processes: [{ ...base, relationship }],
+    }), /relationship/i);
+  }
 });
 
 test("IPC decoding keeps RSS, private commit, and private working set values and timestamps distinct", () => {
@@ -335,6 +471,16 @@ test("browser fixture requires development mode and explicit preview opt-in", as
     assert.equal(initial.sequence, 2);
     assert.equal(initial.sampledAtUnixMs, 15_000);
     assert.equal(initial.processes.find((row) => row.pid === 4_200)?.cpu.value, 17.5);
+    assert.equal(initial.processes.find((row) => row.pid === 4_400)?.relationship.kind, "candidate");
+    assert.deepEqual(initial.processes.find((row) => row.pid === 4_500)?.relationship, {
+      kind: "unresolved",
+      reason: "ParentNotFound",
+      parentPid: 4_999,
+    });
+    assert.deepEqual(initial.processes.find((row) => row.pid === 4_300)?.relationship, {
+      kind: "notObserved",
+      reason: "ChildNotObserved",
+    });
   });
 });
 
@@ -349,12 +495,18 @@ test("browser fixture follows the controlled Rust refresh, failure, and recovery
     assert.equal(complete.sequence, 3);
     assert.equal(complete.complete, true);
     assert.equal(complete.processes.find((row) => row.pid === 4_300)?.observedInSnapshot, true);
+    assert.deepEqual(complete.processes.find((row) => row.pid === 4_300)?.relationship, {
+      kind: "resolved",
+      parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
+    });
 
     const partial = await refreshProcessSnapshot();
     const retainedWorker = partial.processes.find((row) => row.pid === 4_300);
     assert.equal(partial.sequence, 4);
     assert.equal(partial.complete, false);
     assert.equal(retainedWorker?.observedInSnapshot, false);
+    assert.deepEqual(retainedWorker?.relationship, { kind: "notObserved", reason: "ChildNotObserved" });
+    assert.equal(partial.processes.find((row) => row.pid === 4_400)?.observedInSnapshot, false);
     assert.equal(retainedWorker?.cpu.sampledAtUnixMs, 20_000);
 
     await assert.rejects(refreshProcessSnapshot(), /scripted source failure/);
@@ -411,6 +563,7 @@ test("FILETIME identity validation accepts only canonical in-range decimal strin
       startedAtUnixMs: null,
       identityVerified: true,
       observedInSnapshot: true,
+      relationship: { kind: "noEvidence" },
       name: "FILETIME boundary fixture",
       cpu: { value: 1, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 15_000, status: null },
@@ -458,6 +611,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         startedAtUnixMs: null,
         identityVerified: false,
         observedInSnapshot: true,
+        relationship: { kind: "noEvidence" },
         name: "Missing identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 1_024, sampledAtUnixMs: 14_500, status: null },
@@ -470,6 +624,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         startedAtUnixMs: 1_704_067_200_000,
         identityVerified: true,
         observedInSnapshot: true,
+        relationship: { kind: "noEvidence" },
         name: "Invalid identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 2_048, sampledAtUnixMs: 14_500, status: null },

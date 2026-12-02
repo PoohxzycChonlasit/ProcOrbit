@@ -19,8 +19,17 @@ import {
 } from "../../lib/metric-presentation";
 import { observationText, processIdentityKey } from "../../lib/process-presentation";
 import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-snapshot";
-import { groupProcessesByName } from "./process-view";
-import type { ProcessSort, ProcessSortField } from "./process-view";
+import {
+  buildProcessHierarchy,
+  flattenProcessHierarchy,
+  groupProcessesByName,
+} from "./process-view";
+import type {
+  ProcessHierarchyNode,
+  ProcessSort,
+  ProcessSortField,
+  RelationshipDisplayState,
+} from "./process-view";
 
 export interface ProcessTableProps {
   readonly processes: readonly ProcessDto[];
@@ -29,11 +38,15 @@ export interface ProcessTableProps {
   readonly selectedKey: string | null;
   readonly sort: ProcessSort;
   readonly groupByName: boolean;
+  readonly hierarchy: boolean;
+  readonly collapsedKeys: ReadonlySet<string>;
+  readonly forceExpand: boolean;
   readonly maximumCpu: number | null;
   readonly maximumMemory: number | null;
   readonly onSort: (field: ProcessSortField) => void;
   readonly onSelect: (process: ProcessDto, button: HTMLButtonElement) => void;
   readonly registerButton: (key: string, button: HTMLButtonElement | null) => void;
+  readonly onToggleCollapse: (key: string) => void;
 }
 
 interface SortHeadingProps {
@@ -63,6 +76,17 @@ function SortHeading({ field, label, sort, onSort }: SortHeadingProps) {
   );
 }
 
+function relationshipRowText(state: RelationshipDisplayState, process: ProcessDto, parent: ProcessDto | null): string {
+  switch (state) {
+    case "exact": return `Child of PID ${parent?.pid ?? "unknown"}`;
+    case "candidate": return `Tentative parent · PID ${process.relationship.kind === "candidate" ? process.relationship.parent.pid : "unknown"}`;
+    case "noParent": return "Source reported no parent";
+    case "noEvidence": return "Parent relationship unknown";
+    case "stale": return "Relationship not resolved for this retained row";
+    case "unresolved": return "Parent relationship unresolved";
+  }
+}
+
 interface ProcessRowProps {
   readonly process: ProcessDto;
   readonly snapshot: ProcessSnapshotDto;
@@ -72,6 +96,13 @@ interface ProcessRowProps {
   readonly maximumMemory: number | null;
   readonly onSelect: (process: ProcessDto, button: HTMLButtonElement) => void;
   readonly registerButton: (key: string, button: HTMLButtonElement | null) => void;
+  readonly registerHierarchyButton: (key: string, button: HTMLButtonElement | null) => void;
+  readonly node: ProcessHierarchyNode | null;
+  readonly hasChildren: boolean;
+  readonly disclosureEnabled: boolean;
+  readonly collapsed: boolean;
+  readonly onToggleCollapse: (key: string) => void;
+  readonly onProcessKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
 }
 
 function ProcessRow({
@@ -83,24 +114,59 @@ function ProcessRow({
   maximumMemory,
   onSelect,
   registerButton,
+  registerHierarchyButton,
+  node,
+  hasChildren,
+  disclosureEnabled,
+  collapsed,
+  onToggleCollapse,
+  onProcessKeyDown,
 }: ProcessRowProps) {
   const key = processIdentityKey(process, snapshotToken);
   const name = process.name ?? "Unknown process";
   const identityHint = process.identityVerified ? "" : ", lifetime identity unverified";
+  const hierarchy = node !== null;
 
   return (
-    <TableRow aria-selected={selected} data-selected={selected ? "true" : undefined}>
+    <TableRow
+      aria-selected={selected}
+      data-selected={selected ? "true" : undefined}
+      data-depth={node?.depth}
+      data-context-only={node?.contextOnly ? "true" : undefined}
+    >
       <TableCell className="process-name-cell">
-        <button
-          ref={(element) => registerButton(key, element)}
-          className="process-select"
-          type="button"
-          aria-pressed={selected}
-          aria-label={`Inspect ${name}, PID ${process.pid}${identityHint}`}
-          onClick={(event) => onSelect(process, event.currentTarget)}
-        >
-          <span className="process-name">{name}</span>
-        </button>
+        <div className="process-name-layout" style={hierarchy ? { paddingInlineStart: `${node.depth * 18}px` } : undefined}>
+          {hierarchy && hasChildren && disclosureEnabled ? (
+            <button
+              className="tree-disclosure"
+              type="button"
+              aria-label={`${collapsed ? "Expand" : "Collapse"} children of ${name}, PID ${process.pid}`}
+              aria-expanded={!collapsed}
+              onClick={() => onToggleCollapse(key)}
+            >
+              <span aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
+            </button>
+          ) : hierarchy ? <span className="tree-disclosure-spacer" aria-hidden="true" /> : null}
+          <button
+            ref={(element) => {
+              registerButton(key, element);
+              registerHierarchyButton(key, element);
+            }}
+            className="process-select"
+            type="button"
+            aria-pressed={selected}
+            aria-label={`Inspect ${name}, PID ${process.pid}${identityHint}${node?.contextOnly ? ", parent context for a matching process" : ""}`}
+            onKeyDown={onProcessKeyDown}
+            onClick={(event) => onSelect(process, event.currentTarget)}
+          >
+            <span className="process-name">{name}</span>
+            {hierarchy && node && (
+              <span className={`relationship-row-label relationship-${node.relationshipState}`}>
+                {relationshipRowText(node.relationshipState, process, node.parent)}
+              </span>
+            )}
+          </button>
+        </div>
       </TableCell>
       <TableCell className="numeric-cell">{process.pid}</TableCell>
       <TableCell>
@@ -141,14 +207,43 @@ export function ProcessTable({
   selectedKey,
   sort,
   groupByName,
+  hierarchy,
+  collapsedKeys,
+  forceExpand,
   maximumCpu,
   maximumMemory,
   onSort,
   onSelect,
   registerButton,
+  onToggleCollapse,
 }: ProcessTableProps) {
   const groups = groupByName ? groupProcessesByName(processes) : null;
-  const processRows = (rows: readonly ProcessDto[]) => rows.map((process) => {
+  const hierarchyRoots = hierarchy
+    ? buildProcessHierarchy(snapshot.processes, processes, snapshotToken, sort)
+    : [];
+  const hierarchyRows = hierarchy
+    ? flattenProcessHierarchy(hierarchyRoots, forceExpand ? new Set() : collapsedKeys)
+    : [];
+  const nodeByKey = new Map<string, ProcessHierarchyNode>();
+  const indexNode = (node: ProcessHierarchyNode) => {
+    nodeByKey.set(node.key, node);
+    node.children.forEach(indexNode);
+  };
+  hierarchyRoots.forEach(indexNode);
+  const buttonRefs = React.useRef(new Map<string, HTMLButtonElement>());
+  const pendingFocusKey = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!pendingFocusKey.current) return;
+    buttonRefs.current.get(pendingFocusKey.current)?.focus();
+    pendingFocusKey.current = null;
+  }, [hierarchyRows]);
+
+  const registerHierarchyButton = (key: string, button: HTMLButtonElement | null) => {
+    if (button) buttonRefs.current.set(key, button);
+    else buttonRefs.current.delete(key);
+  };
+
+  const processRow = (process: ProcessDto, node: ProcessHierarchyNode | null, onKeyDown: ProcessRowProps["onProcessKeyDown"]) => {
     const key = processIdentityKey(process, snapshotToken);
     return (
       <ProcessRow
@@ -157,18 +252,57 @@ export function ProcessTable({
         snapshot={snapshot}
         snapshotToken={snapshotToken}
         selected={selectedKey === key}
-        onSelect={onSelect}
-        registerButton={registerButton}
         maximumCpu={maximumCpu}
         maximumMemory={maximumMemory}
+        onSelect={onSelect}
+        registerButton={registerButton}
+        registerHierarchyButton={registerHierarchyButton}
+        node={node}
+        hasChildren={Boolean(node && node.children.length > 0)}
+        disclosureEnabled={!forceExpand}
+        collapsed={Boolean(node && !forceExpand && collapsedKeys.has(key))}
+        onToggleCollapse={onToggleCollapse}
+        onProcessKeyDown={onKeyDown}
       />
     );
+  };
+
+  const hierarchyProcessRows = hierarchyRows.map((node, index) => {
+    const key = node.key;
+    const parentKey = node.parent ? processIdentityKey(node.parent, snapshotToken) : null;
+    const focusRow = (row: ProcessHierarchyNode | undefined, event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (!row) return;
+      event.preventDefault();
+      buttonRefs.current.get(row.key)?.focus();
+    };
+    const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === "ArrowDown") focusRow(hierarchyRows[index + 1], event);
+      else if (event.key === "ArrowUp") focusRow(hierarchyRows[index - 1], event);
+      else if (event.key === "Home") focusRow(hierarchyRows[0], event);
+      else if (event.key === "End") focusRow(hierarchyRows[hierarchyRows.length - 1], event);
+      else if (event.key === "ArrowRight" && node.children.length > 0) {
+        event.preventDefault();
+        const isCollapsed = !forceExpand && collapsedKeys.has(key);
+        if (isCollapsed) {
+          pendingFocusKey.current = node.children[0]?.key ?? null;
+          onToggleCollapse(key);
+        } else focusRow(hierarchyRows.find((row) => row.key === node.children[0]?.key), event);
+      } else if (event.key === "ArrowLeft") {
+        const isCollapsed = !forceExpand && collapsedKeys.has(key);
+        if (!forceExpand && node.children.length > 0 && !isCollapsed) {
+          event.preventDefault();
+          onToggleCollapse(key);
+        } else if (parentKey) focusRow(nodeByKey.get(parentKey), event);
+      }
+    };
+    return processRow(node.process, node, onKeyDown);
   });
 
   return (
     <Table className="process-table">
       <TableCaption>
         Controlled process snapshot. All values are synthetic fixture data. Resource bars compare readable values with the largest readable value in this snapshot.
+        {hierarchy ? " Nesting shows only exact, currently observed lifetime links from Rust; tentative and unresolved rows stay detached." : ""}
         {groupByName ? " Grouping uses displayed process name only; it does not verify application identity or process relationships." : ""}
       </TableCaption>
       <TableHeader>
@@ -189,10 +323,10 @@ export function ProcessTable({
                   <span className="process-group-count">{group.processes.length} rows · same displayed name</span>
                 </th>
               </TableRow>
-              {processRows(group.processes)}
+              {group.processes.map((process) => processRow(process, null, () => {}))}
             </TableBody>
           ))
-        : <TableBody>{processRows(processes)}</TableBody>}
+        : <TableBody>{hierarchy ? hierarchyProcessRows : processes.map((process) => processRow(process, null, () => {}))}</TableBody>}
     </Table>
   );
 }
