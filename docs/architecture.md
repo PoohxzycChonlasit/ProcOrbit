@@ -83,12 +83,15 @@ The Rust candidate is a separate implementation path; the Python modules above
 remain the frozen behavioral reference. Do not add unrelated features to the
 Python implementation or remove it as part of the foundation slice.
 
-The smallest current package structure has one library at
-`crates/procorbit-core` and one desktop app at `apps/desktop`. The core library
-owns process identity, typed metric values, snapshot sequencing, and the
-in-memory process state. It has no Tauri or frontend dependency. The desktop
-app owns the deterministic fixture source, the Tauri command boundary, and
-presentation. The frontend owns its filter text and other view-only state.
+The workspace has three bounded packages: `crates/procorbit-core`,
+`crates/procorbit-windows-source`, and `apps/desktop`. The core library owns
+process identity, typed metric values, snapshot sequencing, and in-memory
+process state; it has no Windows, Tauri, or frontend dependency. The Windows
+source crate implements the existing `ProcessSource` boundary and depends on
+the core plus Windows bindings only for Windows builds. The desktop app keeps
+its deterministic fixture source, Tauri command boundary, and presentation;
+it does not depend on or invoke the Windows collector. The frontend owns its
+filter text and other view-only state.
 
 The process identity is PID plus optional exact Windows FILETIME creation
 ticks (100 ns units since 1601 UTC). Missing or zero creation-time evidence
@@ -129,9 +132,31 @@ RSS is not summed because shared pages make that sum an invalid estimate of
 unique physical memory. Private-memory aggregation reports a known subtotal,
 member coverage, unknown statuses, and the timestamp range of measured
 contributors; unknown values are not treated as zero. The controlled fixture
-supplies private-memory values only when explicitly present in its input. No
-Rust platform collector is implemented; the fixture does not validate native
-collection, WebView behavior, runtime isolation, or desktop acceptance.
+supplies private-memory values only when explicitly present in its input.
+
+`procorbit-windows-source` is a read-only adapter, not a production runtime
+connection. It uses bounded `K32EnumProcesses` retries and marks unresolved
+exact-fill results partial. Per-process failures remain separate from scan
+completeness: access-denied rows keep unknown identity and metrics, while a PID
+that disappeared before `OpenProcess` is omitted. PID 0 is excluded as the
+System Idle pseudo-process and duplicate PIDs make the scan partial. The source
+opens one process handle with `PROCESS_QUERY_LIMITED_INFORMATION`, reads exact
+creation FILETIME and cumulative kernel/user counters through that same handle,
+and closes it through RAII. CPU counters retain 100 ns units, use checked
+addition, and carry a per-process monotonic timestamp and the active logical
+CPU count; the core continues to derive CPU utilization and lifetime baselines.
+Metric wall timestamps remain separate and are not replaced by one scan-wide
+sample time. A complete scan means the PID buffer was fully read; sequential
+per-process observations are not an atomic system-wide snapshot.
+`K32GetProcessMemoryInfo` supplies working-set bytes and `PrivateUsage` commit
+bytes. Private working set remains explicitly unavailable in this minimal
+adapter; it is not inferred from either other value. Image paths are queried
+only to derive a basename; the full path is not returned or retained after the
+query. Parent evidence remains unknown because PID enumeration alone does not
+prove a parent lifetime. The adapter's deterministic API-seam tests never call
+the real collector; successful offline compilation does not validate live
+Windows process collection. The desktop fixture still does not validate WebView
+behavior, runtime isolation, or desktop acceptance.
 Unknown metrics carry a reason and no value; measured zero remains numeric
 zero. Unknown observations preserve their wall-clock attempt time when
 available. Snapshot IPC carries each row's current-scan observation state
@@ -165,12 +190,14 @@ provides `AppManifest::commands` and capabilities for explicit restriction
 [frontend commands](https://v2.tauri.app/develop/calling-rust/),
 [content security policy](https://v2.tauri.app/security/csp/)).
 
-This fixture UI uses dependency-free HTML, CSS, and JavaScript. SolidJS was not
-present in the local package cache and was not installed. Tauri 2 and SolidJS
-remain production candidates only; native resource measurements must include
-WebView subprocesses, and keyboard and screen-reader behavior still need
-native validation under separate authority. Tauri uses the operating system's
-WebView rather than bundling one ([Tauri security model](https://v2.tauri.app/security/)).
+The desktop frontend uses Next.js with React and TypeScript as a static export
+loaded by Tauri 2. It does not require a production Node.js server, SSR, Server
+Actions, or a separate HTTP backend. Rust remains the authoritative domain
+implementation; the current desktop fixture continues to provide deterministic
+data and is not connected to the Windows source crate. Native resource
+measurements must include WebView subprocesses, and keyboard and screen-reader
+behavior still need native validation under separate authority. Tauri uses the
+operating system's WebView rather than bundling one ([Tauri security model](https://v2.tauri.app/security/)).
 
 The observed local toolchain is Rust/Cargo 1.98.0 with the
 `x86_64-pc-windows-msvc` target; Visual Studio 2022 Build Tools and Windows SDK
@@ -181,8 +208,10 @@ rights are licensed under MIT; third-party crates and assets remain subject to
 their own license terms. No third-party dependency source is vendored in this
 source repository. Source licensing does not clear binary redistribution:
 target-specific notice review, packaging, signing, native acceptance, and
-redistribution remain separate release constraints. Gate A remains unaccepted,
-Gate B remains NOT RUN, and publication remains HOLD.
+redistribution remain separate release constraints. The prior source baseline
+is published, while this worktree's implementation remains uncommitted and
+unpublished. Gate A remains BLOCKED / NOT ACCEPTED, Gate B remains NOT RUN, and
+binary distribution remains unauthorized.
 
 ### Verification runtime ownership and lifecycle
 

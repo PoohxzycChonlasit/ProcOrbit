@@ -1,0 +1,1173 @@
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+use std::mem::size_of;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use procorbit_core::{
+    ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
+    MetricStatus, MonotonicTimestamp, ProcessIdentity, ProcessObservation, ProcessScan,
+    ProcessSource, ScanError,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+
+const INITIAL_PID_CAPACITY: usize = 64;
+const MAX_PID_CAPACITY: usize = 1_048_576;
+const MAX_ENUMERATION_ATTEMPTS: usize = 15;
+const MAX_IMAGE_PATH_CHARS: usize = 32_768;
+
+static NEXT_CLOCK_DOMAIN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApiFailureKind {
+    AccessDenied,
+    ProcessGone,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ApiFailure {
+    kind: ApiFailureKind,
+    code: u32,
+}
+
+impl ApiFailure {
+    fn from_code(code: u32) -> Self {
+        let kind = match code {
+            ERROR_ACCESS_DENIED => ApiFailureKind::AccessDenied,
+            ERROR_INVALID_PARAMETER => ApiFailureKind::ProcessGone,
+            _ => ApiFailureKind::Unavailable,
+        };
+        Self { kind, code }
+    }
+
+    const fn invalid_reading() -> Self {
+        Self {
+            kind: ApiFailureKind::Unavailable,
+            code: 0,
+        }
+    }
+
+    const fn metric_status(self) -> MetricStatus {
+        match self.kind {
+            ApiFailureKind::AccessDenied => MetricStatus::AccessDenied,
+            ApiFailureKind::ProcessGone | ApiFailureKind::Unavailable => MetricStatus::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RawProcessTimes {
+    creation_filetime_ticks: u64,
+    kernel_time_100ns: u64,
+    user_time_100ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RawMemoryCounters {
+    working_set_bytes: u64,
+    private_commit_bytes: u64,
+}
+
+/// Narrow OS boundary. Tests provide deterministic values here and never call
+/// `WindowsProcessSource::scan`, so they cannot enumerate the host process list.
+trait WindowsApi {
+    type Handle;
+
+    fn enumerate_process_ids(&mut self, buffer: &mut [u32]) -> Result<u32, ApiFailure>;
+    fn open_process(&mut self, pid: u32) -> Result<Self::Handle, ApiFailure>;
+    fn process_times(&mut self, handle: &Self::Handle) -> Result<RawProcessTimes, ApiFailure>;
+    fn memory_counters(&mut self, handle: &Self::Handle) -> Result<RawMemoryCounters, ApiFailure>;
+    fn image_basename(&mut self, handle: &Self::Handle) -> Option<String>;
+    fn active_processor_count(&mut self) -> u32;
+    fn monotonic_timestamp_ns(&mut self) -> Option<u64>;
+    fn wall_timestamp_unix_ms(&mut self) -> Option<u64>;
+}
+
+/// Read-only process source. Keep one instance for a sampling stream so its
+/// monotonic origin and clock-domain identity remain stable across scans.
+pub struct WindowsProcessSource {
+    api: SystemWindowsApi,
+    clock_domain: ClockDomainId,
+}
+
+impl WindowsProcessSource {
+    pub fn new() -> Result<Self, WindowsProcessSourceError> {
+        let domain = NEXT_CLOCK_DOMAIN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| WindowsProcessSourceError::ClockDomainExhausted)?;
+        Ok(Self {
+            api: SystemWindowsApi::new(),
+            clock_domain: ClockDomainId::new(domain),
+        })
+    }
+}
+
+impl ProcessSource for WindowsProcessSource {
+    type Error = WindowsProcessSourceError;
+
+    fn scan(&mut self) -> Result<ProcessScan, Self::Error> {
+        collect_scan(&mut self.api, self.clock_domain)
+    }
+}
+
+#[derive(Debug)]
+pub enum WindowsProcessSourceError {
+    EnumerationFailed(u32),
+    InvalidEnumerationResult,
+    WallClockUnavailable,
+    ClockDomainExhausted,
+    InvalidScan(ScanError),
+}
+
+impl Display for WindowsProcessSourceError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnumerationFailed(code) => {
+                write!(formatter, "process enumeration failed ({code})")
+            }
+            Self::InvalidEnumerationResult => {
+                formatter.write_str("process enumeration returned an invalid byte count")
+            }
+            Self::WallClockUnavailable => {
+                formatter.write_str("wall-clock sample time is unavailable")
+            }
+            Self::ClockDomainExhausted => {
+                formatter.write_str("monotonic clock-domain identifiers are exhausted")
+            }
+            Self::InvalidScan(error) => write!(formatter, "process scan was invalid: {error}"),
+        }
+    }
+}
+
+impl Error for WindowsProcessSourceError {}
+
+fn collect_scan<A: WindowsApi>(
+    api: &mut A,
+    clock_domain: ClockDomainId,
+) -> Result<ProcessScan, WindowsProcessSourceError> {
+    let (pids, mut complete) = enumerate_pids(api)?;
+    let mut seen = HashSet::with_capacity(pids.len());
+    let mut observations = Vec::with_capacity(pids.len());
+
+    for pid in pids {
+        // PID 0 is the System Idle pseudo-process and cannot be opened.
+        if pid == 0 {
+            continue;
+        }
+        if !seen.insert(pid) {
+            complete = false;
+            continue;
+        }
+
+        match api.open_process(pid) {
+            Ok(handle) => observations.push(observe_process(api, handle, pid, clock_domain)),
+            Err(failure) if failure.kind == ApiFailureKind::ProcessGone => {
+                // The process ended after enumeration; a complete PID scan is
+                // still complete for the time at which it was enumerated.
+            }
+            Err(failure) => observations.push(unavailable_process(
+                pid,
+                failure.metric_status(),
+                api.wall_timestamp_unix_ms(),
+            )),
+        }
+    }
+
+    let sampled_at_unix_ms = api
+        .wall_timestamp_unix_ms()
+        .ok_or(WindowsProcessSourceError::WallClockUnavailable)?;
+    ProcessScan::new(sampled_at_unix_ms, complete, observations)
+        .map_err(WindowsProcessSourceError::InvalidScan)
+}
+
+fn enumerate_pids<A: WindowsApi>(
+    api: &mut A,
+) -> Result<(Vec<u32>, bool), WindowsProcessSourceError> {
+    let mut capacity = INITIAL_PID_CAPACITY;
+    let mut last_pids = Vec::new();
+
+    for attempt in 0..MAX_ENUMERATION_ATTEMPTS {
+        let capacity_bytes = capacity
+            .checked_mul(size_of::<u32>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(WindowsProcessSourceError::InvalidEnumerationResult)?;
+        let mut buffer = vec![0_u32; capacity];
+        let bytes_returned = api
+            .enumerate_process_ids(&mut buffer)
+            .map_err(|failure| WindowsProcessSourceError::EnumerationFailed(failure.code))?;
+
+        if bytes_returned > capacity_bytes || bytes_returned as usize % size_of::<u32>() != 0 {
+            return Err(WindowsProcessSourceError::InvalidEnumerationResult);
+        }
+        let count = bytes_returned as usize / size_of::<u32>();
+        last_pids.clear();
+        last_pids.extend_from_slice(&buffer[..count]);
+
+        // Windows gives no explicit truncation flag. An exact fill is
+        // ambiguous and must be retried with a larger bounded buffer.
+        if bytes_returned < capacity_bytes {
+            return Ok((last_pids, true));
+        }
+        if attempt + 1 == MAX_ENUMERATION_ATTEMPTS || capacity == MAX_PID_CAPACITY {
+            return Ok((last_pids, false));
+        }
+        capacity = capacity
+            .checked_mul(2)
+            .unwrap_or(MAX_PID_CAPACITY)
+            .min(MAX_PID_CAPACITY);
+    }
+
+    Ok((last_pids, false))
+}
+
+fn observe_process<A: WindowsApi>(
+    api: &mut A,
+    handle: A::Handle,
+    pid: u32,
+    clock_domain: ClockDomainId,
+) -> ProcessObservation {
+    // Identity and cumulative CPU counters are read from this same owned
+    // process handle. The monotonic timestamp is captured immediately after
+    // the counter read, not once for the whole sequential scan.
+    let times = api.process_times(&handle);
+    let monotonic_ns = times
+        .as_ref()
+        .ok()
+        .and_then(|_| api.monotonic_timestamp_ns());
+    let logical_cpus = times
+        .as_ref()
+        .ok()
+        .map(|_| api.active_processor_count())
+        .unwrap_or(0);
+    let cpu_wall_time = api.wall_timestamp_unix_ms();
+    let cpu = cpu_metric(
+        times,
+        monotonic_ns,
+        logical_cpus,
+        clock_domain,
+        cpu_wall_time,
+    );
+
+    let memory = api.memory_counters(&handle);
+    let memory_wall_time = api.wall_timestamp_unix_ms();
+    let (rss, private_commit) = memory_metrics(memory, memory_wall_time);
+    let name = api.image_basename(&handle).filter(|name| is_basename(name));
+    let creation_ticks = times
+        .as_ref()
+        .ok()
+        .map(|value| value.creation_filetime_ticks)
+        .filter(|ticks| *ticks != 0);
+
+    ProcessObservation::new(
+        ProcessIdentity::from_filetime_ticks(pid, creation_ticks),
+        name,
+        cpu,
+        rss,
+    )
+    .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
+    .with_private_commit(private_commit)
+    // `ProcessObservation::new` intentionally leaves parent evidence unknown.
+    // K32EnumProcesses provides no lifetime-safe ancestry evidence.
+}
+
+fn cpu_metric(
+    times: Result<RawProcessTimes, ApiFailure>,
+    monotonic_ns: Option<u64>,
+    logical_cpu_count: u32,
+    clock_domain: ClockDomainId,
+    wall_time: Option<u64>,
+) -> Metric<CpuCounterSample> {
+    let times = match times {
+        Ok(times) => times,
+        Err(failure) => return unknown_metric(failure.metric_status(), wall_time),
+    };
+    let Some(monotonic_ns) = monotonic_ns else {
+        return unknown_metric(MetricStatus::Unavailable, wall_time);
+    };
+    let Some(cpu_time_100ns) = times.kernel_time_100ns.checked_add(times.user_time_100ns) else {
+        return unknown_metric(MetricStatus::Unavailable, wall_time);
+    };
+    let Some(normalization) = CpuNormalizationBasis::new(logical_cpu_count) else {
+        return unknown_metric(MetricStatus::Unavailable, wall_time);
+    };
+    let Some(wall_time) = wall_time else {
+        return Metric::unknown(MetricStatus::Unavailable);
+    };
+
+    Metric::measured(
+        CpuCounterSample::new(
+            cpu_time_100ns,
+            CpuCounterUnit::hundred_nanoseconds(),
+            MonotonicTimestamp::new(clock_domain, monotonic_ns),
+            normalization,
+        ),
+        wall_time,
+    )
+}
+
+fn memory_metrics(
+    memory: Result<RawMemoryCounters, ApiFailure>,
+    wall_time: Option<u64>,
+) -> (Metric<MemoryBytes>, Metric<MemoryBytes>) {
+    match memory {
+        Ok(counters) => match wall_time {
+            Some(sampled_at) => (
+                Metric::measured(MemoryBytes::new(counters.working_set_bytes), sampled_at),
+                Metric::measured(MemoryBytes::new(counters.private_commit_bytes), sampled_at),
+            ),
+            None => (
+                Metric::unknown(MetricStatus::Unavailable),
+                Metric::unknown(MetricStatus::Unavailable),
+            ),
+        },
+        Err(failure) => (
+            unknown_metric(failure.metric_status(), wall_time),
+            unknown_metric(failure.metric_status(), wall_time),
+        ),
+    }
+}
+
+fn unavailable_process(
+    pid: u32,
+    status: MetricStatus,
+    wall_time: Option<u64>,
+) -> ProcessObservation {
+    ProcessObservation::new(
+        ProcessIdentity::from_filetime_ticks(pid, None),
+        None,
+        unknown_metric(status, wall_time),
+        unknown_metric(status, wall_time),
+    )
+    .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
+    .with_private_commit(unknown_metric(status, wall_time))
+}
+
+fn unknown_metric<T>(status: MetricStatus, wall_time: Option<u64>) -> Metric<T> {
+    match wall_time {
+        Some(sampled_at) => Metric::unknown_at(status, sampled_at),
+        None => Metric::unknown(status),
+    }
+}
+
+fn is_basename(value: &str) -> bool {
+    !value.is_empty() && !value.contains(['\\', '/']) && !value.contains('\0')
+}
+
+fn filetime_ticks(value: FILETIME) -> u64 {
+    (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+}
+
+fn duration_as_monotonic_ns(duration: Duration) -> Option<u64> {
+    u64::try_from(duration.as_nanos()).ok()
+}
+
+fn system_time_unix_ms(time: SystemTime) -> Option<u64> {
+    let duration = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(duration.as_millis()).ok()
+}
+
+fn basename_from_utf16_path(path: &[u16]) -> Option<String> {
+    let end = path
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(path.len());
+    let path = &path[..end];
+    let start = path
+        .iter()
+        .rposition(|unit| *unit == u16::from(b'\\') || *unit == u16::from(b'/'))
+        .map_or(0, |index| index + 1);
+    let basename = String::from_utf16(&path[start..]).ok()?;
+    is_basename(&basename).then_some(basename)
+}
+
+struct OwnedProcessHandle(NonNull<std::ffi::c_void>);
+
+impl OwnedProcessHandle {
+    const fn raw(&self) -> HANDLE {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper is constructed only from a non-null handle
+        // returned by OpenProcess and closes it exactly once.
+        unsafe {
+            CloseHandle(self.raw());
+        }
+    }
+}
+
+struct SystemWindowsApi {
+    monotonic_origin: Instant,
+    image_path_buffer: Vec<u16>,
+}
+
+impl SystemWindowsApi {
+    fn new() -> Self {
+        Self {
+            monotonic_origin: Instant::now(),
+            image_path_buffer: vec![0; MAX_IMAGE_PATH_CHARS],
+        }
+    }
+}
+
+impl WindowsApi for SystemWindowsApi {
+    type Handle = OwnedProcessHandle;
+
+    fn enumerate_process_ids(&mut self, buffer: &mut [u32]) -> Result<u32, ApiFailure> {
+        let bytes = buffer
+            .len()
+            .checked_mul(size_of::<u32>())
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(ApiFailure::invalid_reading)?;
+        let mut bytes_returned = 0_u32;
+        // SAFETY: the mutable slice is valid for `bytes` writable bytes and
+        // `bytes_returned` is a valid output pointer for the duration of call.
+        let succeeded =
+            unsafe { K32EnumProcesses(buffer.as_mut_ptr(), bytes, &mut bytes_returned) };
+        if succeeded == 0 {
+            // SAFETY: GetLastError is called immediately after the failed API.
+            Err(ApiFailure::from_code(unsafe { GetLastError() }))
+        } else {
+            Ok(bytes_returned)
+        }
+    }
+
+    fn open_process(&mut self, pid: u32) -> Result<Self::Handle, ApiFailure> {
+        // PROCESS_QUERY_LIMITED_INFORMATION is sufficient for the read-only
+        // APIs below. No mutation, VM_READ, inheritance, or debug rights are requested.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        match NonNull::new(raw) {
+            Some(handle) => Ok(OwnedProcessHandle(handle)),
+            None => {
+                // SAFETY: GetLastError is called immediately after OpenProcess fails.
+                Err(ApiFailure::from_code(unsafe { GetLastError() }))
+            }
+        }
+    }
+
+    fn process_times(&mut self, handle: &Self::Handle) -> Result<RawProcessTimes, ApiFailure> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: all output pointers refer to initialized FILETIME values and
+        // the process handle remains owned and alive for this call.
+        let succeeded = unsafe {
+            GetProcessTimes(
+                handle.raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if succeeded == 0 {
+            // SAFETY: GetLastError is called immediately after the failed API.
+            return Err(ApiFailure::from_code(unsafe { GetLastError() }));
+        }
+        Ok(RawProcessTimes {
+            creation_filetime_ticks: filetime_ticks(creation),
+            kernel_time_100ns: filetime_ticks(kernel),
+            user_time_100ns: filetime_ticks(user),
+        })
+    }
+
+    fn memory_counters(&mut self, handle: &Self::Handle) -> Result<RawMemoryCounters, ApiFailure> {
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let bytes = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>())
+            .map_err(|_| ApiFailure::invalid_reading())?;
+        counters.cb = bytes;
+        // SAFETY: PROCESS_MEMORY_COUNTERS_EX has the documented prefix layout
+        // and `cb` is exactly its writable size; the handle remains owned.
+        let succeeded = unsafe {
+            K32GetProcessMemoryInfo(
+                handle.raw(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX)
+                    .cast::<PROCESS_MEMORY_COUNTERS>(),
+                bytes,
+            )
+        };
+        if succeeded == 0 {
+            // SAFETY: GetLastError is called immediately after the failed API.
+            return Err(ApiFailure::from_code(unsafe { GetLastError() }));
+        }
+        let working_set_bytes =
+            u64::try_from(counters.WorkingSetSize).map_err(|_| ApiFailure::invalid_reading())?;
+        let private_commit_bytes =
+            u64::try_from(counters.PrivateUsage).map_err(|_| ApiFailure::invalid_reading())?;
+        Ok(RawMemoryCounters {
+            working_set_bytes,
+            private_commit_bytes,
+        })
+    }
+
+    fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {
+        self.image_path_buffer.fill(0);
+        let mut length = u32::try_from(self.image_path_buffer.len()).ok()?;
+        // SAFETY: the UTF-16 buffer is writable for `length` code units, and
+        // the handle remains owned. The path is reduced to a basename below.
+        let succeeded = unsafe {
+            QueryFullProcessImageNameW(
+                handle.raw(),
+                0,
+                self.image_path_buffer.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        let basename = if succeeded == 0 || length as usize > self.image_path_buffer.len() {
+            // Read the OS error immediately; this optional metadata failure is
+            // intentionally not logged or exposed.
+            let _ = unsafe { GetLastError() };
+            None
+        } else {
+            basename_from_utf16_path(&self.image_path_buffer[..length as usize])
+        };
+        // The full path is transient only and cleared before returning.
+        self.image_path_buffer.fill(0);
+        basename
+    }
+
+    fn active_processor_count(&mut self) -> u32 {
+        // SAFETY: ALL_PROCESSOR_GROUPS is a documented selector and the call
+        // has no pointer arguments or memory-safety preconditions.
+        unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+    }
+
+    fn monotonic_timestamp_ns(&mut self) -> Option<u64> {
+        duration_as_monotonic_ns(self.monotonic_origin.elapsed())
+    }
+
+    fn wall_timestamp_unix_ms(&mut self) -> Option<u64> {
+        system_time_unix_ms(SystemTime::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    enum EnumerationStep {
+        Pids(Vec<u32>),
+        AlwaysFull,
+        Fail(ApiFailure),
+    }
+
+    struct FakeProcess {
+        open: Option<Result<(), ApiFailure>>,
+        times: VecDeque<Result<RawProcessTimes, ApiFailure>>,
+        memory: VecDeque<Result<RawMemoryCounters, ApiFailure>>,
+        name: Option<String>,
+    }
+
+    impl FakeProcess {
+        fn readable(times: RawProcessTimes, memory: RawMemoryCounters, name: &str) -> Self {
+            Self {
+                open: None,
+                times: VecDeque::from([Ok(times)]),
+                memory: VecDeque::from([Ok(memory)]),
+                name: Some(name.to_owned()),
+            }
+        }
+    }
+
+    struct FakeHandle {
+        id: usize,
+        pid: u32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakeHandle {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeApi {
+        enumeration: VecDeque<EnumerationStep>,
+        processes: HashMap<u32, FakeProcess>,
+        cpu_counts: VecDeque<u32>,
+        monotonic: VecDeque<Option<u64>>,
+        wall: VecDeque<Option<u64>>,
+        capacities: Vec<usize>,
+        opened: Vec<u32>,
+        queried_handles: Vec<usize>,
+        drops: Arc<AtomicUsize>,
+        next_handle: usize,
+    }
+
+    impl FakeApi {
+        fn new(enumeration: impl IntoIterator<Item = EnumerationStep>) -> Self {
+            Self {
+                enumeration: enumeration.into_iter().collect(),
+                processes: HashMap::new(),
+                cpu_counts: VecDeque::new(),
+                monotonic: VecDeque::new(),
+                wall: VecDeque::new(),
+                capacities: Vec::new(),
+                opened: Vec::new(),
+                queried_handles: Vec::new(),
+                drops: Arc::new(AtomicUsize::new(0)),
+                next_handle: 1,
+            }
+        }
+
+        fn add_process(&mut self, pid: u32, process: FakeProcess) {
+            self.processes.insert(pid, process);
+        }
+
+        fn process_drop_count(&self) -> usize {
+            self.drops.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WindowsApi for FakeApi {
+        type Handle = FakeHandle;
+
+        fn enumerate_process_ids(&mut self, buffer: &mut [u32]) -> Result<u32, ApiFailure> {
+            self.capacities.push(buffer.len());
+            match self
+                .enumeration
+                .pop_front()
+                .unwrap_or(EnumerationStep::Pids(Vec::new()))
+            {
+                EnumerationStep::Pids(pids) => {
+                    let count = pids.len().min(buffer.len());
+                    buffer[..count].copy_from_slice(&pids[..count]);
+                    Ok(u32::try_from(count * size_of::<u32>()).unwrap())
+                }
+                EnumerationStep::AlwaysFull => {
+                    for (index, pid) in buffer.iter_mut().enumerate() {
+                        *pid = u32::try_from(index + 1).unwrap();
+                    }
+                    Ok(u32::try_from(buffer.len() * size_of::<u32>()).unwrap())
+                }
+                EnumerationStep::Fail(error) => Err(error),
+            }
+        }
+
+        fn open_process(&mut self, pid: u32) -> Result<Self::Handle, ApiFailure> {
+            self.opened.push(pid);
+            if let Some(process) = self.processes.get_mut(&pid) {
+                if let Some(open) = process.open.take() {
+                    open?;
+                }
+            } else {
+                return Err(ApiFailure {
+                    kind: ApiFailureKind::ProcessGone,
+                    code: ERROR_INVALID_PARAMETER,
+                });
+            }
+            let id = self.next_handle;
+            self.next_handle += 1;
+            Ok(FakeHandle {
+                id,
+                pid,
+                drops: Arc::clone(&self.drops),
+            })
+        }
+
+        fn process_times(&mut self, handle: &Self::Handle) -> Result<RawProcessTimes, ApiFailure> {
+            self.queried_handles.push(handle.id);
+            self.processes
+                .get_mut(&handle.pid)
+                .and_then(|process| process.times.pop_front())
+                .unwrap_or(Err(ApiFailure::invalid_reading()))
+        }
+
+        fn memory_counters(
+            &mut self,
+            handle: &Self::Handle,
+        ) -> Result<RawMemoryCounters, ApiFailure> {
+            self.queried_handles.push(handle.id);
+            self.processes
+                .get_mut(&handle.pid)
+                .and_then(|process| process.memory.pop_front())
+                .unwrap_or(Err(ApiFailure::invalid_reading()))
+        }
+
+        fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {
+            self.queried_handles.push(handle.id);
+            self.processes
+                .get(&handle.pid)
+                .and_then(|process| process.name.clone())
+        }
+
+        fn active_processor_count(&mut self) -> u32 {
+            self.cpu_counts.pop_front().unwrap_or(0)
+        }
+
+        fn monotonic_timestamp_ns(&mut self) -> Option<u64> {
+            self.monotonic.pop_front().unwrap_or(Some(1))
+        }
+
+        fn wall_timestamp_unix_ms(&mut self) -> Option<u64> {
+            self.wall.pop_front().unwrap_or(Some(100))
+        }
+    }
+
+    fn times(creation: u64, kernel: u64, user: u64) -> RawProcessTimes {
+        RawProcessTimes {
+            creation_filetime_ticks: creation,
+            kernel_time_100ns: kernel,
+            user_time_100ns: user,
+        }
+    }
+
+    fn memory(rss: u64, private: u64) -> RawMemoryCounters {
+        RawMemoryCounters {
+            working_set_bytes: rss,
+            private_commit_bytes: private,
+        }
+    }
+
+    fn scan(api: &mut FakeApi) -> Result<ProcessScan, WindowsProcessSourceError> {
+        collect_scan(api, ClockDomainId::new(17))
+    }
+
+    fn measured_cpu(process: &ProcessObservation) -> CpuCounterSample {
+        *process
+            .cpu_counter()
+            .value()
+            .expect("CPU counter should be measured")
+    }
+
+    #[test]
+    fn exact_fill_retries_before_marking_enumeration_complete() {
+        let mut pids = (1..=INITIAL_PID_CAPACITY as u32 + 1).collect::<Vec<_>>();
+        let first = pids.clone();
+        pids.truncate(INITIAL_PID_CAPACITY + 1);
+        let mut api = FakeApi::new([EnumerationStep::Pids(first), EnumerationStep::Pids(pids)]);
+
+        let result = scan(&mut api).unwrap();
+
+        assert_eq!(
+            api.capacities,
+            [INITIAL_PID_CAPACITY, INITIAL_PID_CAPACITY * 2]
+        );
+        assert!(result.is_complete());
+    }
+
+    #[test]
+    fn retry_exhaustion_returns_a_partial_scan() {
+        let mut api =
+            FakeApi::new((0..MAX_ENUMERATION_ATTEMPTS).map(|_| EnumerationStep::AlwaysFull));
+
+        let result = scan(&mut api).unwrap();
+
+        assert!(!result.is_complete());
+        assert_eq!(api.capacities.len(), MAX_ENUMERATION_ATTEMPTS);
+    }
+
+    #[test]
+    fn enumeration_failure_is_an_error_not_a_complete_empty_scan() {
+        let mut api = FakeApi::new([EnumerationStep::Fail(ApiFailure {
+            kind: ApiFailureKind::Unavailable,
+            code: 123,
+        })]);
+
+        assert!(matches!(
+            scan(&mut api),
+            Err(WindowsProcessSourceError::EnumerationFailed(123))
+        ));
+    }
+
+    #[test]
+    fn failed_retry_does_not_promote_the_truncated_scan_to_complete() {
+        let full = (1..=INITIAL_PID_CAPACITY as u32).collect::<Vec<_>>();
+        let mut api = FakeApi::new([
+            EnumerationStep::Pids(full),
+            EnumerationStep::Fail(ApiFailure {
+                kind: ApiFailureKind::Unavailable,
+                code: 9,
+            }),
+        ]);
+
+        assert!(matches!(
+            scan(&mut api),
+            Err(WindowsProcessSourceError::EnumerationFailed(9))
+        ));
+    }
+
+    #[test]
+    fn reserved_and_duplicate_pids_are_handled_conservatively() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![0, 41, 41])]);
+        api.add_process(
+            41,
+            FakeProcess {
+                open: Some(Err(ApiFailure {
+                    kind: ApiFailureKind::ProcessGone,
+                    code: ERROR_INVALID_PARAMETER,
+                })),
+                times: VecDeque::new(),
+                memory: VecDeque::new(),
+                name: None,
+            },
+        );
+
+        let result = scan(&mut api).unwrap();
+
+        assert!(
+            !result.is_complete(),
+            "duplicate process IDs invalidate completeness"
+        );
+        assert_eq!(api.opened, [41], "PID 0 is reserved and is never opened");
+        assert!(result.processes().is_empty());
+    }
+
+    #[test]
+    fn access_denied_keeps_pid_with_unknown_metrics_and_unverified_identity() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![42])]);
+        api.add_process(
+            42,
+            FakeProcess {
+                open: Some(Err(ApiFailure {
+                    kind: ApiFailureKind::AccessDenied,
+                    code: ERROR_ACCESS_DENIED,
+                })),
+                times: VecDeque::new(),
+                memory: VecDeque::new(),
+                name: None,
+            },
+        );
+        api.wall = VecDeque::from([Some(101), Some(102)]);
+
+        let result = scan(&mut api).unwrap();
+        let process = &result.processes()[0];
+
+        assert!(result.is_complete());
+        assert_eq!(process.identity().started_at_filetime_ticks(), None);
+        assert_eq!(
+            process.cpu_counter().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(process.cpu_counter().sampled_at_unix_ms(), Some(101));
+        assert_eq!(
+            process.memory_rss().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(
+            process.memory_private_commit().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(
+            process.memory_private_working_set().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert_eq!(
+            process.parent_evidence(),
+            procorbit_core::ParentEvidence::Unknown
+        );
+    }
+
+    #[test]
+    fn process_disappearance_after_enumeration_is_not_fabricated_as_a_row() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![43])]);
+        api.add_process(
+            43,
+            FakeProcess {
+                open: Some(Err(ApiFailure {
+                    kind: ApiFailureKind::ProcessGone,
+                    code: ERROR_INVALID_PARAMETER,
+                })),
+                times: VecDeque::new(),
+                memory: VecDeque::new(),
+                name: None,
+            },
+        );
+
+        let result = scan(&mut api).unwrap();
+
+        assert!(result.is_complete());
+        assert!(result.processes().is_empty());
+    }
+
+    #[test]
+    fn exact_filetime_and_all_metrics_use_the_same_owned_handle() {
+        let creation = 0x0123_4567_89ab_cdef;
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![77])]);
+        api.add_process(
+            77,
+            FakeProcess::readable(times(creation, 20, 30), memory(400, 800), "worker.exe"),
+        );
+        api.cpu_counts.push_back(8);
+        api.monotonic.push_back(Some(5_000));
+
+        let result = scan(&mut api).unwrap();
+        let process = &result.processes()[0];
+
+        assert_eq!(
+            process.identity().started_at_filetime_ticks(),
+            Some(creation)
+        );
+        assert_eq!(process.name(), Some("worker.exe"));
+        let cpu = measured_cpu(process);
+        assert_eq!(cpu.value(), 50);
+        assert_eq!(cpu.unit(), CpuCounterUnit::hundred_nanoseconds());
+        assert_eq!(cpu.monotonic().nanoseconds(), 5_000);
+        assert_eq!(cpu.normalization().logical_cpu_count(), 8);
+        assert_eq!(process.memory_rss().value().unwrap().value(), 400);
+        assert_eq!(
+            process.memory_private_commit().value().unwrap().value(),
+            800
+        );
+        assert_eq!(
+            process.memory_private_working_set().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert!(api.queried_handles.iter().all(|handle| *handle == 1));
+        assert_eq!(api.process_drop_count(), 1);
+    }
+
+    #[test]
+    fn reused_pid_gets_a_new_exact_identity_and_current_cpu_basis() {
+        let mut api = FakeApi::new([
+            EnumerationStep::Pids(vec![88]),
+            EnumerationStep::Pids(vec![88]),
+        ]);
+        let mut process = FakeProcess::readable(times(100, 10, 20), memory(1, 2), "same.exe");
+        process.times.push_back(Ok(times(101, 30, 40)));
+        process.memory.push_back(Ok(memory(3, 4)));
+        api.add_process(88, process);
+        api.cpu_counts = VecDeque::from([2, 4]);
+        api.monotonic = VecDeque::from([Some(100), Some(200)]);
+
+        let first = scan(&mut api).unwrap();
+        let second = scan(&mut api).unwrap();
+
+        assert_eq!(
+            first.processes()[0].identity().started_at_filetime_ticks(),
+            Some(100)
+        );
+        assert_eq!(
+            second.processes()[0].identity().started_at_filetime_ticks(),
+            Some(101)
+        );
+        assert_eq!(
+            measured_cpu(&first.processes()[0])
+                .normalization()
+                .logical_cpu_count(),
+            2
+        );
+        assert_eq!(
+            measured_cpu(&second.processes()[0])
+                .normalization()
+                .logical_cpu_count(),
+            4
+        );
+        assert_eq!(api.process_drop_count(), 2);
+    }
+
+    #[test]
+    fn cpu_counter_overflow_is_unknown_without_losing_identity_or_memory() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![90])]);
+        api.add_process(
+            90,
+            FakeProcess::readable(times(123, u64::MAX, 1), memory(0, 12), "overflow.exe"),
+        );
+        api.cpu_counts.push_back(2);
+
+        let result = scan(&mut api).unwrap();
+        let process = &result.processes()[0];
+
+        assert_eq!(process.identity().started_at_filetime_ticks(), Some(123));
+        assert_eq!(
+            process.cpu_counter().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert_eq!(process.memory_rss().value().unwrap().value(), 0);
+        assert_eq!(process.memory_private_commit().value().unwrap().value(), 12);
+    }
+
+    #[test]
+    fn per_process_times_are_distinct_and_wall_time_is_never_replaced() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![1, 2])]);
+        api.add_process(
+            1,
+            FakeProcess::readable(times(10, 1, 2), memory(1, 2), "one.exe"),
+        );
+        api.add_process(
+            2,
+            FakeProcess::readable(times(20, 3, 4), memory(3, 4), "two.exe"),
+        );
+        api.cpu_counts = VecDeque::from([2, 2]);
+        api.monotonic = VecDeque::from([Some(111), Some(222)]);
+        api.wall = VecDeque::from([Some(500), Some(501), Some(450), Some(452), Some(400)]);
+
+        let result = scan(&mut api).unwrap();
+
+        assert_eq!(
+            measured_cpu(&result.processes()[0])
+                .monotonic()
+                .nanoseconds(),
+            111
+        );
+        assert_eq!(
+            measured_cpu(&result.processes()[1])
+                .monotonic()
+                .nanoseconds(),
+            222
+        );
+        assert_eq!(
+            result.processes()[1].cpu_counter().sampled_at_unix_ms(),
+            Some(450)
+        );
+        assert_eq!(
+            result.sampled_at_unix_ms(),
+            400,
+            "wall-clock rollback remains observable"
+        );
+    }
+
+    #[test]
+    fn missing_timestamps_remain_unknown_and_zero_remains_measured() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![5])]);
+        api.add_process(
+            5,
+            FakeProcess::readable(times(50, 0, 0), memory(0, 0), "zero.exe"),
+        );
+        api.cpu_counts.push_back(2);
+        api.monotonic.push_back(None);
+        api.wall = VecDeque::from([None, Some(10), Some(9)]);
+
+        let result = scan(&mut api).unwrap();
+        let process = &result.processes()[0];
+
+        assert_eq!(
+            process.cpu_counter().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert_eq!(process.cpu_counter().sampled_at_unix_ms(), None);
+        assert_eq!(process.memory_rss().value().unwrap().value(), 0);
+        assert_eq!(process.memory_private_commit().value().unwrap().value(), 0);
+        assert_eq!(process.memory_rss().sampled_at_unix_ms(), Some(10));
+        assert_eq!(result.sampled_at_unix_ms(), 9);
+    }
+
+    #[test]
+    fn absent_final_wall_clock_fails_the_scan() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(Vec::new())]);
+        api.wall.push_back(None);
+
+        assert!(matches!(
+            scan(&mut api),
+            Err(WindowsProcessSourceError::WallClockUnavailable)
+        ));
+    }
+
+    #[test]
+    fn process_memory_failure_is_unknown_and_handle_closes_on_failure() {
+        let mut process = FakeProcess::readable(times(50, 1, 1), memory(2, 3), "failed.exe");
+        process.memory = VecDeque::from([Err(ApiFailure {
+            kind: ApiFailureKind::AccessDenied,
+            code: ERROR_ACCESS_DENIED,
+        })]);
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![6])]);
+        api.add_process(6, process);
+
+        let result = scan(&mut api).unwrap();
+        let observation = &result.processes()[0];
+
+        assert_eq!(
+            observation.memory_rss().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(
+            observation.memory_private_commit().status(),
+            Some(MetricStatus::AccessDenied)
+        );
+        assert_eq!(api.process_drop_count(), 1);
+    }
+
+    #[test]
+    fn basename_parser_never_returns_the_full_path() {
+        let path: Vec<u16> = "C:\\Users\\private\\worker.exe\0".encode_utf16().collect();
+        assert_eq!(
+            basename_from_utf16_path(&path).as_deref(),
+            Some("worker.exe")
+        );
+    }
+
+    #[test]
+    fn filetime_conversion_preserves_both_words_exactly() {
+        let value = FILETIME {
+            dwLowDateTime: 0x89ab_cdef,
+            dwHighDateTime: 0x0123_4567,
+        };
+        assert_eq!(filetime_ticks(value), 0x0123_4567_89ab_cdef);
+        assert_eq!(
+            ProcessIdentity::from_filetime_ticks(9, Some(filetime_ticks(FILETIME::default())))
+                .started_at_filetime_ticks(),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_clock_values_are_rejected_without_fabricated_timestamps() {
+        assert_eq!(
+            duration_as_monotonic_ns(Duration::from_secs(u64::MAX)),
+            None
+        );
+        let before_epoch = UNIX_EPOCH.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(system_time_unix_ms(before_epoch), None);
+    }
+
+    #[test]
+    fn zero_logical_processors_make_cpu_unknown() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![7])]);
+        api.add_process(
+            7,
+            FakeProcess::readable(times(70, 10, 20), memory(30, 40), "zero-cpu.exe"),
+        );
+        api.cpu_counts.push_back(0);
+        api.monotonic.push_back(Some(1_000));
+
+        let result = scan(&mut api).unwrap();
+
+        assert_eq!(
+            result.processes()[0].cpu_counter().status(),
+            Some(MetricStatus::Unavailable)
+        );
+    }
+
+    #[test]
+    fn process_disappearance_during_identity_read_keeps_metrics_conservative() {
+        let mut process = FakeProcess::readable(times(70, 10, 20), memory(30, 40), "vanished.exe");
+        process.times = VecDeque::from([Err(ApiFailure {
+            kind: ApiFailureKind::ProcessGone,
+            code: ERROR_INVALID_PARAMETER,
+        })]);
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![8])]);
+        api.add_process(8, process);
+
+        let result = scan(&mut api).unwrap();
+        let observation = &result.processes()[0];
+
+        assert_eq!(observation.identity().started_at_filetime_ticks(), None);
+        assert_eq!(
+            observation.cpu_counter().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert_eq!(observation.memory_rss().value().unwrap().value(), 30);
+        assert_eq!(api.process_drop_count(), 1);
+    }
+}
