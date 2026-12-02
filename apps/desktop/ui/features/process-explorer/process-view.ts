@@ -4,6 +4,7 @@ import type {
   ProcessSnapshotDto,
 } from "../../lib/tauri/process-snapshot.ts";
 import { compareProcessIdentity, processIdentityKey } from "../../lib/process-presentation.ts";
+import { getMetricTimestampState } from "../../lib/metric-presentation.ts";
 
 export type ProcessSortField = "name" | "pid" | "cpu" | "memory";
 export type SortDirection = "asc" | "desc";
@@ -11,6 +12,24 @@ export type SortDirection = "asc" | "desc";
 export interface ProcessSort {
   readonly field: ProcessSortField;
   readonly direction: SortDirection;
+}
+
+export type ObservationFilter = "all" | "observed" | "retained";
+export type ReadingFilter = "all" | "unavailable";
+
+// Filter supported readings only; the current source does not measure Private Working Set.
+const processMetrics = (process: ProcessDto): readonly MetricDto<number>[] => [
+  process.cpu,
+  process.memoryRss,
+  process.memoryPrivateCommit,
+];
+
+export function hasUnavailableReading(process: ProcessDto, snapshotAtUnixMs: number): boolean {
+  return processMetrics(process).some((metric) => {
+    if (metric.value === null) return true;
+    const timestamp = getMetricTimestampState(snapshotAtUnixMs, metric.sampledAtUnixMs);
+    return timestamp.kind === "missing" || timestamp.kind === "invalid" || timestamp.kind === "future";
+  });
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -25,12 +44,58 @@ export function resolveSelectedProcess(
   ) ?? null;
 }
 
-export function filterProcesses(processes: readonly ProcessDto[], query: string): ProcessDto[] {
+export function filterProcesses(
+  processes: readonly ProcessDto[],
+  query: string,
+  observation: ObservationFilter = "all",
+  readings: ReadingFilter = "all",
+  snapshotAtUnixMs = Number.NaN,
+): ProcessDto[] {
   const normalized = query.trim().toLowerCase();
-  if (normalized.length === 0) return [...processes];
-  return processes.filter((process) =>
-    `${process.name ?? "unknown process"} ${process.pid}`.toLowerCase().includes(normalized),
-  );
+  return processes.filter((process) => {
+    const matchesQuery = normalized.length === 0
+      || `${process.name ?? "unknown process"} ${process.pid}`.toLowerCase().includes(normalized);
+    const matchesObservation = observation === "all"
+      || (observation === "observed" ? process.observedInSnapshot : !process.observedInSnapshot);
+    const matchesReadings = readings === "all"
+      || hasUnavailableReading(process, snapshotAtUnixMs);
+    return matchesQuery && matchesObservation && matchesReadings;
+  });
+}
+
+export interface ProcessNameGroup {
+  readonly label: string;
+  readonly processes: readonly ProcessDto[];
+}
+
+export function groupProcessesByName(processes: readonly ProcessDto[]): ProcessNameGroup[] {
+  const groups = new Map<string, { label: string; processes: ProcessDto[] }>();
+  let unnamedIndex = 0;
+  for (const process of processes) {
+    const name = process.name?.trim();
+    const label = name || "Unknown process name";
+    const key = name ? name.toLocaleLowerCase() : `unknown-row:${unnamedIndex++}`;
+    const group = groups.get(key);
+    if (group) group.processes.push(process);
+    else groups.set(key, { label, processes: [process] });
+  }
+  return [...groups.values()];
+}
+
+export function maximumReadableMetric(
+  processes: readonly ProcessDto[],
+  field: "cpu" | "memory",
+  snapshotAtUnixMs: number,
+): number | null {
+  let maximum: number | null = null;
+  for (const process of processes) {
+    const metric = field === "cpu" ? process.cpu : process.memoryRss;
+    const timestamp = getMetricTimestampState(snapshotAtUnixMs, metric.sampledAtUnixMs);
+    if (timestamp.kind === "missing" || timestamp.kind === "invalid" || timestamp.kind === "future") continue;
+    const value = metricSortValue(metric, field);
+    if (value !== null && (maximum === null || value > maximum)) maximum = value;
+  }
+  return maximum;
 }
 
 function metricSortValue(metric: MetricDto<number>, field: "cpu" | "memory"): number | null {

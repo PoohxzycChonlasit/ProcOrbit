@@ -6,15 +6,25 @@ import { Button } from "../../components/ui/button";
 import { ReloadIcon, SearchIcon } from "../../components/ui/icons";
 import { Input } from "../../components/ui/input";
 import { ProcessInspector } from "../process-inspector/process-inspector";
-import { getProcessSnapshot, refreshProcessSnapshot } from "../../lib/tauri/process-snapshot";
+import {
+  getProcessSnapshot,
+  isSyntheticBrowserPreviewActive,
+  refreshProcessSnapshot,
+} from "../../lib/tauri/process-snapshot";
 import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-snapshot";
 import { processIdentityKey } from "../../lib/process-presentation";
 import {
   filterProcesses,
+  maximumReadableMetric,
   resolveSelectedProcess,
   sortProcesses,
 } from "./process-view";
-import type { ProcessSort, ProcessSortField } from "./process-view";
+import type {
+  ObservationFilter,
+  ProcessSort,
+  ProcessSortField,
+  ReadingFilter,
+} from "./process-view";
 import { ProcessTable } from "./process-table";
 import {
   initialSnapshotLifecycleState,
@@ -35,6 +45,9 @@ export function ProcessExplorer() {
   );
   const [query, setQuery] = React.useState("");
   const [sort, setSort] = React.useState<ProcessSort>({ field: "name", direction: "asc" });
+  const [observationFilter, setObservationFilter] = React.useState<ObservationFilter>("all");
+  const [readingFilter, setReadingFilter] = React.useState<ReadingFilter>("all");
+  const [groupByName, setGroupByName] = React.useState(false);
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const selectedKeyRef = React.useRef<string | null>(null);
   const requestRef = React.useRef(0);
@@ -121,7 +134,7 @@ export function ProcessExplorer() {
     }
     if (selectedKey === null && focusReturnKey.current) {
       const trigger = processButtons.current.get(focusReturnKey.current);
-      if (trigger?.isConnected) trigger.focus();
+      if (trigger?.isConnected && trigger.getClientRects().length > 0) trigger.focus();
       else searchInput.current?.focus();
       focusReturnKey.current = null;
     }
@@ -142,8 +155,23 @@ export function ProcessExplorer() {
   const snapshot = lifecycle.snapshot;
   const visibleProcesses = React.useMemo(() => {
     if (!snapshot) return [];
-    return sortProcesses(filterProcesses(snapshot.processes, query), sort);
-  }, [query, snapshot, sort]);
+    return sortProcesses(
+      filterProcesses(
+        snapshot.processes,
+        query,
+        observationFilter,
+        readingFilter,
+        snapshot.sampledAtUnixMs,
+      ),
+      sort,
+    );
+  }, [observationFilter, query, readingFilter, snapshot, sort]);
+  const maximumCpu = snapshot
+    ? maximumReadableMetric(snapshot.processes, "cpu", snapshot.sampledAtUnixMs)
+    : null;
+  const maximumMemory = snapshot
+    ? maximumReadableMetric(snapshot.processes, "memory", snapshot.sampledAtUnixMs)
+    : null;
 
   const selectedProcess = React.useMemo(() => {
     if (!snapshot || !selectedKey) return null;
@@ -172,6 +200,7 @@ export function ProcessExplorer() {
       ? "Loading the controlled fixture snapshot…"
       : "Snapshot unavailable";
   const visibleError = errorMessage(lifecycle.error);
+  const browserPreview = isSyntheticBrowserPreviewActive();
 
   return (
     <div className="process-explorer-page">
@@ -179,7 +208,7 @@ export function ProcessExplorer() {
         <div className="page-title-block">
           <div className="title-line">
             <h1>Process Explorer</h1>
-            <span className="fixture-badge">Synthetic fixture</span>
+            <span className="fixture-badge">{browserPreview ? "Browser preview · synthetic" : "Synthetic fixture"}</span>
           </div>
           <p className="page-subtitle">Local process snapshot · read only</p>
         </div>
@@ -212,7 +241,10 @@ export function ProcessExplorer() {
 
       {visibleError && <div className="error-banner" role="alert">{visibleError}</div>}
 
-      <div className={`process-workspace${compact ? " process-workspace-compact" : ""}`}>
+      <div
+        className={`process-workspace${compact ? " process-workspace-compact" : ""}`}
+        data-inspector-open={selectedProcess ? "true" : "false"}
+      >
         <section className="process-list-panel" aria-label="Process snapshot">
           {!snapshot && lifecycle.status === "loading" ? (
             <div className="loading-state" role="status">Loading the controlled fixture…</div>
@@ -230,8 +262,44 @@ export function ProcessExplorer() {
             <>
               <div className="list-heading">
                 <h2>Processes</h2>
-                <span className="result-count">{visibleProcesses.length} shown</span>
+                <span className="result-count">{visibleProcesses.length} of {snapshot.processes.length} snapshot rows</span>
               </div>
+              <div className="process-controls" role="group" aria-label="Process view controls">
+                <label className="filter-control">
+                  <span>Observation</span>
+                  <select
+                    value={observationFilter}
+                    onChange={(event) => setObservationFilter(event.currentTarget.value as ObservationFilter)}
+                  >
+                    <option value="all">All rows</option>
+                    <option value="observed">Observed in snapshot</option>
+                    <option value="retained">Retained rows</option>
+                  </select>
+                </label>
+                <label className="filter-control">
+                  <span>Readings</span>
+                  <select
+                    value={readingFilter}
+                    onChange={(event) => setReadingFilter(event.currentTarget.value as ReadingFilter)}
+                  >
+                    <option value="all">All readings</option>
+                    <option value="unavailable">Unavailable / invalid (CPU, RSS, commit)</option>
+                  </select>
+                </label>
+                <Button
+                  className="group-toggle"
+                  variant="quiet"
+                  aria-pressed={groupByName}
+                  onClick={() => setGroupByName((value) => !value)}
+                >
+                  {groupByName ? "Ungroup names" : "Group by process name"}
+                </Button>
+              </div>
+              {groupByName && (
+                <p className="grouping-note">
+                  Display-name grouping only. Matching names do not verify a shared application or process relationship.
+                </p>
+              )}
               {visibleProcesses.length === 0 ? (
                 <div className="empty-state empty-filter-state" role="status">
                   <h3>No matching processes</h3>
@@ -244,6 +312,9 @@ export function ProcessExplorer() {
                   snapshotToken={snapshotToken}
                   selectedKey={selectedKey}
                   sort={sort}
+                  groupByName={groupByName}
+                  maximumCpu={maximumCpu}
+                  maximumMemory={maximumMemory}
                   onSort={onSort}
                   onSelect={(process) => onSelect(process)}
                   registerButton={registerButton}
@@ -264,8 +335,8 @@ export function ProcessExplorer() {
       </div>
 
       <footer className="page-footer">
-        <span>Fixture values are synthetic and remain in memory.</span>
-        {snapshot && !snapshot.complete && <span>Rows not observed in this partial scan are retained and marked stale.</span>}
+        <span>Fixture values are synthetic and remain in memory. Unknown readings are not zero.</span>
+        {snapshot && !snapshot.complete && <span>Rows not observed during this partial scan are retained and marked stale.</span>}
       </footer>
     </div>
   );

@@ -137,11 +137,24 @@ async function invokeProcessSnapshot(
   }
 
   const invoke = window.__TAURI__?.core?.invoke;
-  if (typeof invoke !== "function") {
-    throw new Error("Tauri IPC is unavailable. Open the controlled desktop fixture.");
+  if (typeof invoke === "function") {
+    return parseProcessSnapshot(await invoke(command));
   }
 
-  return parseProcessSnapshot(await invoke(command));
+  if (isSyntheticBrowserPreviewActive()) {
+    const { invokeBrowserPreview } = await import("./browser-preview-fixture.ts");
+    return parseProcessSnapshot(await invokeBrowserPreview(command));
+  }
+
+  throw new Error("Tauri IPC is unavailable. Open the controlled desktop fixture.");
+}
+
+export function isSyntheticBrowserPreviewActive(): boolean {
+  const previewWasRequested = process.env.NODE_ENV === "development"
+    && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1";
+
+  return previewWasRequested
+    && (typeof window === "undefined" || typeof window.__TAURI__?.core?.invoke !== "function");
 }
 
 export function getProcessSnapshot(): Promise<ProcessSnapshotDto> {

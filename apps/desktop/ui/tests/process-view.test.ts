@@ -22,6 +22,9 @@ import {
 } from "../lib/process-presentation.ts";
 import {
   filterProcesses,
+  groupProcessesByName,
+  hasUnavailableReading,
+  maximumReadableMetric,
   resolveSelectedProcess,
   sortProcesses,
 } from "../features/process-explorer/process-view.ts";
@@ -61,6 +64,35 @@ const snapshot = (processes: ProcessDto[], sequence = 2): ProcessSnapshotDto => 
   complete: false,
   processes,
 });
+
+async function withBrowserContext<T>(
+  nodeEnv: string | undefined,
+  previewEnabled: boolean,
+  windowValue: unknown,
+  action: () => Promise<T>,
+): Promise<T> {
+  const env = globalThis.process.env;
+  const previousNodeEnv = env.NODE_ENV;
+  const previousPreviewFlag = env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW;
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+  const setEnv = (name: string, value: string | undefined) => {
+    if (value === undefined) Reflect.deleteProperty(env, name);
+    else Object.defineProperty(env, name, { configurable: true, enumerable: true, value, writable: true });
+  };
+  setEnv("NODE_ENV", nodeEnv);
+  setEnv("NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW", previewEnabled ? "1" : undefined);
+  Object.defineProperty(globalThis, "window", { configurable: true, value: windowValue });
+
+  try {
+    return await action();
+  } finally {
+    setEnv("NODE_ENV", previousNodeEnv);
+    setEnv("NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW", previousPreviewFlag);
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+}
 
 test("process lifetime keys preserve exact FILETIME ticks within the same display millisecond", () => {
   const first = process({ startedAtFiletimeTicks: "133485408000000001" });
@@ -289,6 +321,77 @@ test("public snapshot functions select passive reads and explicit refresh IPC co
   assert.deepEqual(commands, ["get_process_snapshot", "refresh_process_snapshot"]);
 });
 
+test("browser fixture requires development mode and explicit preview opt-in", async () => {
+  await withBrowserContext("development", false, {}, async () => {
+    await assert.rejects(getProcessSnapshot(), /Tauri IPC is unavailable/);
+  });
+
+  await withBrowserContext("production", true, {}, async () => {
+    await assert.rejects(getProcessSnapshot(), /Tauri IPC is unavailable/);
+  });
+
+  await withBrowserContext("development", true, {}, async () => {
+    const initial = await getProcessSnapshot();
+    assert.equal(initial.sequence, 2);
+    assert.equal(initial.sampledAtUnixMs, 15_000);
+    assert.equal(initial.processes.find((row) => row.pid === 4_200)?.cpu.value, 17.5);
+  });
+});
+
+test("browser fixture follows the controlled Rust refresh, failure, and recovery sequence", async () => {
+  await withBrowserContext("development", true, {}, async () => {
+    const firstRead = await getProcessSnapshot();
+    const repeatedRead = await getProcessSnapshot();
+    assert.deepEqual(repeatedRead, firstRead);
+    assert.equal(firstRead.sequence, 2);
+
+    const complete = await refreshProcessSnapshot();
+    assert.equal(complete.sequence, 3);
+    assert.equal(complete.complete, true);
+    assert.equal(complete.processes.find((row) => row.pid === 4_300)?.observedInSnapshot, true);
+
+    const partial = await refreshProcessSnapshot();
+    const retainedWorker = partial.processes.find((row) => row.pid === 4_300);
+    assert.equal(partial.sequence, 4);
+    assert.equal(partial.complete, false);
+    assert.equal(retainedWorker?.observedInSnapshot, false);
+    assert.equal(retainedWorker?.cpu.sampledAtUnixMs, 20_000);
+
+    await assert.rejects(refreshProcessSnapshot(), /scripted source failure/);
+    assert.deepEqual(await getProcessSnapshot(), partial);
+
+    const recovered = await refreshProcessSnapshot();
+    assert.equal(recovered.sequence, 5);
+    assert.equal(recovered.complete, true);
+    assert.equal(recovered.sampledAtUnixMs, 30_000);
+    assert.equal(recovered.processes.find((row) => row.pid === 4_200)?.cpu.value, 20);
+
+    await assert.rejects(refreshProcessSnapshot(), /controlled fixture exhausted/);
+    assert.deepEqual(await getProcessSnapshot(), recovered);
+  });
+});
+
+test("real Tauri IPC takes precedence over the browser fixture", async () => {
+  const commands: string[] = [];
+  const tauriSnapshot = { sequence: 77, sampledAtUnixMs: 77_000, complete: true, processes: [] };
+
+  await withBrowserContext("development", true, {
+    __TAURI__: {
+      core: {
+        invoke: async (command: string) => {
+          commands.push(command);
+          return tauriSnapshot;
+        },
+      },
+    },
+  }, async () => {
+    assert.equal((await getProcessSnapshot()).sequence, 77);
+    assert.equal((await refreshProcessSnapshot()).sequence, 77);
+  });
+
+  assert.deepEqual(commands, ["get_process_snapshot", "refresh_process_snapshot"]);
+});
+
 test("FILETIME identity validation accepts only canonical in-range decimal strings", () => {
   const ticks = [
     "18446744073709551615",
@@ -385,4 +488,68 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
     assert.notEqual(row.memoryPrivateCommit.value, null);
     assert.equal(row.memoryPrivateWorkingSet.value, null);
   }
+});
+
+test("observation and reading filters distinguish observed, retained, zero, and unavailable rows", () => {
+  const fullyMeasured = {
+    cpu: metric(0),
+    memoryRss: metric(0),
+    memoryPrivateCommit: metric(0),
+    memoryPrivateWorkingSet: metric(0),
+  };
+  const observedZero = process({ ...fullyMeasured, pid: 4_200, name: "Zero", observedInSnapshot: true });
+  const retained = process({ ...fullyMeasured, pid: 4_300, name: "Retained", observedInSnapshot: false });
+  const future = process({
+    ...fullyMeasured,
+    pid: 4_400,
+    name: "Future",
+    memoryRss: metric(10, 15_001),
+  });
+  const denied = process({
+    ...fullyMeasured,
+    pid: 4_500,
+    name: "Denied",
+    memoryPrivateCommit: metric<number>(null, 15_000, "Access denied"),
+  });
+  const rows = [observedZero, retained, future, denied];
+
+  assert.equal(hasUnavailableReading(observedZero, 15_000), false);
+  assert.equal(hasUnavailableReading(future, 15_000), true);
+  assert.equal(hasUnavailableReading(denied, 15_000), true);
+  assert.deepEqual(filterProcesses(rows, "", "observed", "all", 15_000), [observedZero, future, denied]);
+  assert.deepEqual(filterProcesses(rows, "", "retained", "all", 15_000), [retained]);
+  assert.deepEqual(filterProcesses(rows, "", "all", "unavailable", 15_000), [future, denied]);
+});
+
+test("name grouping preserves individual process rows and keeps unnamed rows separate", () => {
+  const first = process({ pid: 4_200, name: "Same Name" });
+  const second = process({ pid: 4_300, name: "same name", startedAtFiletimeTicks: "133485408000000002" });
+  const unnamedOne = process({ pid: 4_400, name: null });
+  const unnamedTwo = process({ pid: 4_500, name: "   " });
+  const groups = groupProcessesByName([first, second, unnamedOne, unnamedTwo]);
+
+  assert.deepEqual(groups.map((group) => group.label), ["Same Name", "Unknown process name", "Unknown process name"]);
+  assert.deepEqual(groups[0]?.processes, [first, second]);
+  assert.deepEqual(groups.slice(1).map((group) => group.processes.length), [1, 1]);
+});
+
+test("relative resource scales exclude missing, invalid, and future-dated readings", () => {
+  const zero = process({ cpu: metric(0) });
+  const future = process({ pid: 4_300, cpu: metric(99, 15_001) });
+  const missing = process({ pid: 4_400, cpu: metric(500, null) });
+
+  assert.equal(maximumReadableMetric([zero, future, missing], "cpu", 15_000), 0);
+  assert.equal(maximumReadableMetric([zero, future], "memory", 15_000), 58_720_256);
+});
+
+test("unavailable-reading filter excludes unsupported private working set fields", () => {
+  const fixtureRow = process({
+    cpu: metric(17.5),
+    memoryRss: metric(58_720_256),
+    memoryPrivateCommit: metric(34_603_008),
+    memoryPrivateWorkingSet: metric<number>(null, null, "Unavailable"),
+  });
+
+  assert.equal(hasUnavailableReading(fixtureRow, 15_000), false);
+  assert.deepEqual(filterProcesses([fixtureRow], "", "all", "unavailable", 15_000), []);
 });

@@ -19,6 +19,7 @@ import {
 } from "../../lib/metric-presentation";
 import { observationText, processIdentityKey } from "../../lib/process-presentation";
 import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-snapshot";
+import { groupProcessesByName } from "./process-view";
 import type { ProcessSort, ProcessSortField } from "./process-view";
 
 export interface ProcessTableProps {
@@ -27,6 +28,9 @@ export interface ProcessTableProps {
   readonly snapshotToken: number;
   readonly selectedKey: string | null;
   readonly sort: ProcessSort;
+  readonly groupByName: boolean;
+  readonly maximumCpu: number | null;
+  readonly maximumMemory: number | null;
   readonly onSort: (field: ProcessSortField) => void;
   readonly onSelect: (process: ProcessDto, button: HTMLButtonElement) => void;
   readonly registerButton: (key: string, button: HTMLButtonElement | null) => void;
@@ -64,6 +68,8 @@ interface ProcessRowProps {
   readonly snapshot: ProcessSnapshotDto;
   readonly snapshotToken: number;
   readonly selected: boolean;
+  readonly maximumCpu: number | null;
+  readonly maximumMemory: number | null;
   readonly onSelect: (process: ProcessDto, button: HTMLButtonElement) => void;
   readonly registerButton: (key: string, button: HTMLButtonElement | null) => void;
 }
@@ -73,6 +79,8 @@ function ProcessRow({
   snapshot,
   snapshotToken,
   selected,
+  maximumCpu,
+  maximumMemory,
   onSelect,
   registerButton,
 }: ProcessRowProps) {
@@ -92,9 +100,6 @@ function ProcessRow({
           onClick={(event) => onSelect(process, event.currentTarget)}
         >
           <span className="process-name">{name}</span>
-          <span className={`observation-label${process.observedInSnapshot ? "" : " observation-retained"}`}>
-            {observationText(process.observedInSnapshot)}
-          </span>
         </button>
       </TableCell>
       <TableCell className="numeric-cell">{process.pid}</TableCell>
@@ -104,6 +109,7 @@ function ProcessRow({
           resource="cpu"
           compact
           metric={process.cpu}
+          relativeMaximum={maximumCpu}
           snapshotAtUnixMs={snapshot.sampledAtUnixMs}
           formatValue={formatCpuPercent}
         />
@@ -114,6 +120,7 @@ function ProcessRow({
           resource="memory"
           compact
           metric={process.memoryRss}
+          relativeMaximum={maximumMemory}
           snapshotAtUnixMs={snapshot.sampledAtUnixMs}
           formatValue={formatMemoryBytes}
         />
@@ -133,13 +140,37 @@ export function ProcessTable({
   snapshotToken,
   selectedKey,
   sort,
+  groupByName,
+  maximumCpu,
+  maximumMemory,
   onSort,
   onSelect,
   registerButton,
 }: ProcessTableProps) {
+  const groups = groupByName ? groupProcessesByName(processes) : null;
+  const processRows = (rows: readonly ProcessDto[]) => rows.map((process) => {
+    const key = processIdentityKey(process, snapshotToken);
+    return (
+      <ProcessRow
+        key={key}
+        process={process}
+        snapshot={snapshot}
+        snapshotToken={snapshotToken}
+        selected={selectedKey === key}
+        onSelect={onSelect}
+        registerButton={registerButton}
+        maximumCpu={maximumCpu}
+        maximumMemory={maximumMemory}
+      />
+    );
+  });
+
   return (
     <Table className="process-table">
-      <TableCaption>Controlled process snapshot. All values are synthetic fixture data.</TableCaption>
+      <TableCaption>
+        Controlled process snapshot. All values are synthetic fixture data. Resource bars compare readable values with the largest readable value in this snapshot.
+        {groupByName ? " Grouping uses displayed process name only; it does not verify application identity or process relationships." : ""}
+      </TableCaption>
       <TableHeader>
         <TableRow>
           <SortHeading field="name" label="Process" sort={sort} onSort={onSort} />
@@ -149,22 +180,19 @@ export function ProcessTable({
           <TableHead>Observation</TableHead>
         </TableRow>
       </TableHeader>
-      <TableBody>
-        {processes.map((process) => {
-          const key = processIdentityKey(process, snapshotToken);
-          return (
-            <ProcessRow
-              key={key}
-              process={process}
-              snapshot={snapshot}
-              snapshotToken={snapshotToken}
-              selected={selectedKey === key}
-              onSelect={onSelect}
-              registerButton={registerButton}
-            />
-          );
-        })}
-      </TableBody>
+      {groups
+        ? groups.map((group, index) => (
+            <TableBody key={`group:${index}`}>
+              <TableRow className="process-group-row">
+                <th className="process-group-heading" scope="rowgroup" colSpan={5}>
+                  <span>{group.label}</span>
+                  <span className="process-group-count">{group.processes.length} rows · same displayed name</span>
+                </th>
+              </TableRow>
+              {processRows(group.processes)}
+            </TableBody>
+          ))
+        : <TableBody>{processRows(processes)}</TableBody>}
     </Table>
   );
 }

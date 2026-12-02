@@ -94,6 +94,10 @@ export function ProcessInspector({
             <dt>Observation</dt>
             <dd>{observationText(process.observedInSnapshot)}</dd>
           </div>
+          <div className="detail-row">
+            <dt>Parent relationship</dt>
+            <dd>Unavailable in this snapshot</dd>
+          </div>
         </dl>
       </section>
 

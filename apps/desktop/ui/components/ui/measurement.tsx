@@ -16,6 +16,7 @@ export interface MeasurementProps {
   readonly snapshotAtUnixMs: number;
   readonly formatValue: (value: number) => string;
   readonly compact?: boolean;
+  readonly relativeMaximum?: number | null;
 }
 
 export function Measurement({
@@ -25,14 +26,29 @@ export function Measurement({
   snapshotAtUnixMs,
   formatValue,
   compact = false,
+  relativeMaximum = null,
 }: MeasurementProps) {
   const status = metricStatusText(metric);
+  const timestampState = getMetricTimestampState(snapshotAtUnixMs, metric.sampledAtUnixMs);
+  const timestampCanBeCompared = timestampState.kind === "same-millisecond" || timestampState.kind === "past";
+  const relativeWidth = metric.value !== null
+    && timestampCanBeCompared
+    && relativeMaximum !== null
+    && Number.isFinite(relativeMaximum)
+    && relativeMaximum > 0
+    ? Math.max(0, Math.min(100, metric.value / relativeMaximum * 100))
+    : null;
 
   return (
     <div className={cn("measurement", compact && "measurement-compact")} data-resource={resource}>
       <span className="measurement-label">{label}</span>
       <div className="measurement-reading">
         <span className="measurement-value">{metricValueText(metric, formatValue)}</span>
+        {compact && relativeWidth !== null && (
+          <span className="measurement-scale" aria-hidden="true">
+            <span style={{ width: `${relativeWidth}%` }} />
+          </span>
+        )}
         {status && <span className="measurement-status">{status}</span>}
         <span className="measurement-age">
           {metricTimestampText(getMetricTimestampState(snapshotAtUnixMs, metric.sampledAtUnixMs))}
