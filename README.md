@@ -33,9 +33,9 @@ verified or released.
 The Python implementation is now a frozen behavioral reference while a
 separate Rust-first foundation is developed. The current Rust candidate has a
 core library and a deterministic Tauri fixture application; it reads no live
-processes and is not an accepted replacement or release. Tauri 2 and SolidJS
-remain conditional production candidates pending native resource and
-accessibility validation.
+processes and is not an accepted replacement or release. Its desktop UI uses
+Next.js static export with React, TypeScript, and Tailwind CSS inside Tauri 2.
+Native resource and accessibility validation remain open.
 
 The following capabilities are **planned** and are not implemented product
 features:
@@ -98,6 +98,16 @@ and restores their prior PowerShell values after the test process exits. The opt
 collector integration remains a separate Windows verification gate. The
 interactive application uses the current Windows user's local application
 data directory.
+
+### Rust desktop fixture UI
+
+The frontend lives in `apps/desktop/ui`; its static export is written to
+`apps/desktop/ui/out` and embedded by the Tauri fixture. From that directory,
+run `npm ci` once when setting up the local environment, then use
+`npm run typecheck`, `npm test`, and `npm run tauri:build`. The Tauri build
+script exports the frontend before compiling the fixture crate. This UI calls
+only the read-only fixture snapshot command and does not establish native
+Windows acceptance or live-process behavior.
 
 See [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md)
 for repository guidance and the current runtime/testability boundaries.

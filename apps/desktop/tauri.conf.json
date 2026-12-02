@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.procorbit.fixture",
   "build": {
-    "frontendDist": "dist"
+    "frontendDist": "ui/out"
   },
   "app": {
     "withGlobalTauri": true,
