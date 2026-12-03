@@ -882,7 +882,12 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
 }
 
 .inspector-header {

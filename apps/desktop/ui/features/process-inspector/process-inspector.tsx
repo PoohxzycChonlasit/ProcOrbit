@@ -455,6 +455,7 @@ export function ProcessInspector({
     <aside
       ref={panelRef}
       className={`inspector-panel${compact ? " inspector-compact" : ""}`}
+      tabIndex={0}
       aria-label="Process inspector"
       aria-labelledby="inspector-title"
       data-open="true"
