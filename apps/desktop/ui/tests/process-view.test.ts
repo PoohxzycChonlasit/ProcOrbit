@@ -9,6 +9,10 @@ import {
   refreshProcessSnapshot,
 } from "../lib/tauri/process-snapshot.ts";
 import {
+  benchmarkRowCountFromSearch,
+  buildBenchmarkSnapshot,
+} from "../lib/tauri/browser-preview-fixture.ts";
+import {
   getMetricTimestampState,
   formatCpuPercent,
   formatExactMemoryBytes,
@@ -883,6 +887,60 @@ test("browser fixture requires development mode and explicit preview opt-in", as
       getProcessResourceAggregate({ ...editor, startedAtFiletimeTicks: "133485408000000002" }, initial.sequence),
       /identity|lifetime/i,
     );
+  });
+});
+
+test("browser benchmark selector allows only the fixed 1000 and 5000 row sizes", () => {
+  assert.equal(benchmarkRowCountFromSearch("?benchmarkRows=1000"), 1_000);
+  assert.equal(benchmarkRowCountFromSearch("?benchmarkRows=5000"), 5_000);
+  assert.equal(benchmarkRowCountFromSearch("?benchmarkRows=4999"), null);
+  assert.equal(benchmarkRowCountFromSearch("?benchmarkRows=all"), null);
+  assert.equal(benchmarkRowCountFromSearch("?benchmarkRows=1000&benchmarkRows=5000"), null);
+  assert.equal(benchmarkRowCountFromSearch(undefined), null);
+});
+
+test("browser benchmark snapshot preserves typed exact relationships and unknown attribution", () => {
+  const decoded = parseProcessSnapshot(buildBenchmarkSnapshot(1_000));
+  const first = decoded.processes[0];
+  const second = decoded.processes[1];
+
+  assert.equal(decoded.complete, true);
+  assert.equal(decoded.processes.length, 1_000);
+  assert.equal(first?.pid, 10_000);
+  assert.deepEqual(first?.relationship, { kind: "noParent" });
+  assert.equal(second?.pid, 10_001);
+  assert.deepEqual(second?.relationship, {
+    kind: "resolved",
+    parent: { pid: 10_000, startedAtFiletimeTicks: first?.startedAtFiletimeTicks },
+  });
+  assert.equal(typeof second?.startedAtFiletimeTicks, "string");
+  assert.deepEqual(first?.applicationAttribution, { kind: "unknown", reason: "missingEvidence" });
+  assert.deepEqual(first?.workloadRoleAttribution, { kind: "unknown", reason: "missingEvidence" });
+  assert.equal(first?.cpu.value, 0, "synthetic measured zero remains distinct from unknown");
+  assert.equal(first?.cpu.sampledAtUnixMs, decoded.sampledAtUnixMs);
+  assert.equal(first?.memoryPrivateCommit.value, null);
+  assert.equal(first?.memoryPrivateCommit.status, "Not sampled");
+});
+
+test("browser benchmark IPC keeps one selected snapshot and leaves aggregates unavailable", async () => {
+  await withBrowserContext("development", true, { location: { search: "?benchmarkRows=1000" } }, async () => {
+    const initial = await getProcessSnapshot();
+    const repeated = await getProcessSnapshot();
+    const refreshed = await refreshProcessSnapshot();
+    const first = initial.processes[0];
+
+    assert.equal(initial.processes.length, 1_000);
+    assert.deepEqual(repeated, initial);
+    assert.deepEqual(refreshed, initial);
+    assert.ok(first);
+    await assert.rejects(
+      getProcessResourceAggregate(first, initial.sequence),
+      /unavailable in the synthetic benchmark preview/i,
+    );
+  });
+
+  await withBrowserContext("development", true, {}, async () => {
+    assert.equal((await getProcessSnapshot()).processes.length, 4);
   });
 });
 

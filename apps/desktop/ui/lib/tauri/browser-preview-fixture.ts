@@ -5,6 +5,55 @@ import type {
   ProcessSnapshotDto,
 } from "./process-snapshot.ts";
 
+export type BenchmarkProcessCount = 1_000 | 5_000;
+
+export function benchmarkRowCountFromSearch(search: string | null | undefined): BenchmarkProcessCount | null {
+  const values = new URLSearchParams(search ?? "").getAll("benchmarkRows");
+  if (values.length !== 1) return null;
+  if (values[0] === "1000") return 1_000;
+  if (values[0] === "5000") return 5_000;
+  return null;
+}
+
+/** Deterministic synthetic-only rows for explicit local browser profiling. */
+export function buildBenchmarkSnapshot(count: BenchmarkProcessCount): ProcessSnapshotDto {
+  if (count !== 1_000 && count !== 5_000) {
+    throw new Error("The synthetic browser benchmark supports only 1000 or 5000 rows.");
+  }
+
+  const creationTicksBase = 133485408000000001n;
+  const sampledAtUnixMs = 20_000;
+  const processes: ProcessSnapshotDto["processes"][number][] = [];
+  for (let index = 0; index < count; index += 1) {
+    const parentIndex = index === 0 ? null : Math.floor((index - 1) / 4);
+    processes.push({
+      pid: 10_000 + index,
+      startedAtFiletimeTicks: (creationTicksBase + BigInt(index)).toString(),
+      startedAtUnixMs: 1_704_067_200_000,
+      identityVerified: true,
+      observedInSnapshot: true,
+      relationship: parentIndex === null
+        ? { kind: "noParent" }
+        : {
+            kind: "resolved",
+            parent: {
+              pid: 10_000 + parentIndex,
+              startedAtFiletimeTicks: (creationTicksBase + BigInt(parentIndex)).toString(),
+            },
+          },
+      applicationAttribution: missingAttribution,
+      workloadRoleAttribution: missingAttribution,
+      name: `Synthetic Benchmark Process ${index}`,
+      cpu: { value: index % 100, sampledAtUnixMs, status: null },
+      memoryRss: { value: (index % 64) * 1_048_576, sampledAtUnixMs, status: null },
+      memoryPrivateCommit: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
+      memoryPrivateWorkingSet: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
+    });
+  }
+
+  return { sequence: 2, sampledAtUnixMs, complete: true, processes };
+}
+
 interface SingleMemberFixture {
   readonly cpu: {
     readonly value: number;
@@ -569,14 +618,32 @@ const refreshOutcomes: readonly (ProcessSnapshotDto | Error)[] = [
 
 let currentSnapshot: ProcessSnapshotDto = initialSnapshot;
 let nextRefreshOutcome = 0;
+let cachedBenchmarkSnapshot: { readonly count: BenchmarkProcessCount; readonly snapshot: ProcessSnapshotDto } | null = null;
+
+function benchmarkSnapshotForCurrentPage(): ProcessSnapshotDto | null {
+  const search = typeof window === "undefined" ? undefined : window.location?.search;
+  const count = benchmarkRowCountFromSearch(search);
+  if (count === null) {
+    cachedBenchmarkSnapshot = null;
+    return null;
+  }
+  if (cachedBenchmarkSnapshot?.count !== count) {
+    cachedBenchmarkSnapshot = { count, snapshot: buildBenchmarkSnapshot(count) };
+  }
+  return cachedBenchmarkSnapshot.snapshot;
+}
 
 export async function invokeBrowserPreview(
   command: "get_process_snapshot" | "refresh_process_snapshot" | "get_process_resource_aggregate",
   args?: ProcessResourceAggregateRequestDto,
 ): Promise<ProcessSnapshotDto | ProcessResourceAggregateDto> {
-  if (command === "get_process_snapshot") return currentSnapshot;
+  const benchmarkSnapshot = benchmarkSnapshotForCurrentPage();
+  if (command === "get_process_snapshot") return benchmarkSnapshot ?? currentSnapshot;
 
   if (command === "get_process_resource_aggregate") {
+    if (benchmarkSnapshot !== null) {
+      throw new Error("Resource aggregates are unavailable in the synthetic benchmark preview.");
+    }
     if (!args) throw new Error("resource aggregate request is missing its process identity");
     if (args.snapshotSequence !== currentSnapshot.sequence) {
       throw new Error("resource aggregate request refers to a stale snapshot sequence");
@@ -593,6 +660,7 @@ export async function invokeBrowserPreview(
     return aggregate;
   }
 
+  if (benchmarkSnapshot !== null) return benchmarkSnapshot;
   const outcome = refreshOutcomes[nextRefreshOutcome];
   nextRefreshOutcome += 1;
   if (!outcome) throw new Error("process source failed: controlled fixture exhausted");
