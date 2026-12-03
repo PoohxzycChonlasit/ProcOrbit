@@ -7,6 +7,11 @@ import { ReloadIcon, SearchIcon } from "../../components/ui/icons";
 import { Input } from "../../components/ui/input";
 import { ProcessInspector } from "../process-inspector/process-inspector";
 import {
+  PRIVATE_COMMIT_LABEL,
+  PRIVATE_WORKING_SET_LABEL,
+  RSS_MEMORY_LABEL,
+} from "../../lib/metric-presentation";
+import {
   getProcessSnapshot,
   isSyntheticBrowserPreviewActive,
   refreshProcessSnapshot,
@@ -18,7 +23,9 @@ import {
   maximumReadableMetric,
   pruneCollapsedProcessKeys,
   resolveSelectedProcess,
+  snapshotMetricCoverageText,
   sortProcesses,
+  summarizeSnapshotCoverage,
 } from "./process-view";
 import type {
   ObservationFilter,
@@ -158,6 +165,10 @@ export function ProcessExplorer() {
   }, [dismissInspector, selectedKey]);
 
   const snapshot = lifecycle.snapshot;
+  const snapshotCoverage = React.useMemo(
+    () => snapshot ? summarizeSnapshotCoverage(snapshot) : null,
+    [snapshot],
+  );
   const visibleProcesses = React.useMemo(() => {
     if (!snapshot) return [];
     return sortProcesses(
@@ -225,7 +236,13 @@ export function ProcessExplorer() {
         <div className="page-title-block">
           <div className="title-line">
             <h1>Process Explorer</h1>
-            <span className="fixture-badge">{browserPreview ? "Browser preview · synthetic" : "Synthetic fixture"}</span>
+              <span className="fixture-badge">
+                {process.env.NODE_ENV === "development"
+                  && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
+                  && browserPreview
+                  ? "Browser preview · synthetic"
+                  : "Synthetic fixture"}
+              </span>
           </div>
           <p className="page-subtitle">Local process snapshot · read only</p>
         </div>
@@ -257,6 +274,38 @@ export function ProcessExplorer() {
       </div>
 
       {visibleError && <div className="error-banner" role="alert">{visibleError}</div>}
+
+      {snapshotCoverage && (
+        <section className="snapshot-coverage" aria-labelledby="snapshot-coverage-heading">
+          <div className="snapshot-coverage-summary">
+            <h2 id="snapshot-coverage-heading">Snapshot coverage</h2>
+            <p>
+              {snapshotCoverage.scanComplete ? "Scan complete" : "Partial scan"} · {snapshotCoverage.observedRows} observed · {snapshotCoverage.retainedRows} retained · {snapshotCoverage.totalRows} returned rows
+            </p>
+          </div>
+          <dl className="snapshot-coverage-metrics">
+            <div>
+              <dt>Host-normalized CPU</dt>
+              <dd>{snapshotMetricCoverageText(snapshotCoverage.cpu.validSampleCount, snapshotCoverage.observedRows)}</dd>
+            </div>
+            <div>
+              <dt>{RSS_MEMORY_LABEL}</dt>
+              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryRss.validSampleCount, snapshotCoverage.observedRows)}</dd>
+            </div>
+            <div>
+              <dt>{PRIVATE_COMMIT_LABEL}</dt>
+              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateCommit.validSampleCount, snapshotCoverage.observedRows)}</dd>
+            </div>
+            <div>
+              <dt>{PRIVATE_WORKING_SET_LABEL}</dt>
+              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateWorkingSet.validSampleCount, snapshotCoverage.observedRows)}</dd>
+            </div>
+          </dl>
+          <p className="snapshot-coverage-note">
+            Counts include observed rows with finite values and valid timestamps; measured zero counts. Older samples remain counted and show age per row. Partial scans may omit processes.
+          </p>
+        </section>
+      )}
 
       <div
         className={`process-workspace${compact ? " process-workspace-compact" : ""}`}

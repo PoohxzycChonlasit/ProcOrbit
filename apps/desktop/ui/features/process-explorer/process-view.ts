@@ -18,6 +18,55 @@ export interface ProcessSort {
 export type ObservationFilter = "all" | "observed" | "retained";
 export type ReadingFilter = "all" | "unavailable";
 
+export interface SnapshotMetricCoverage {
+  readonly validSampleCount: number;
+}
+
+export interface SnapshotResourceCoverage {
+  readonly totalRows: number;
+  readonly observedRows: number;
+  readonly retainedRows: number;
+  readonly scanComplete: boolean;
+  readonly cpu: SnapshotMetricCoverage;
+  readonly memoryRss: SnapshotMetricCoverage;
+  readonly memoryPrivateCommit: SnapshotMetricCoverage;
+  readonly memoryPrivateWorkingSet: SnapshotMetricCoverage;
+}
+
+export function snapshotMetricCoverageText(validSampleCount: number, observedRows: number): string {
+  return observedRows === 0 ? "Unavailable" : `${validSampleCount} of ${observedRows} rows`;
+}
+
+function hasTimestampValidValue(metric: MetricDto<number>, snapshotAtUnixMs: number): boolean {
+  if (metric.value === null || !Number.isFinite(metric.value)) return false;
+  const timestamp = getMetricTimestampState(snapshotAtUnixMs, metric.sampledAtUnixMs);
+  return timestamp.kind === "same-millisecond" || timestamp.kind === "past";
+}
+
+/**
+ * Count usable per-process values in the accepted snapshot without summing
+ * resources. Valid older samples remain counted; their age stays visible per row.
+ */
+export function summarizeSnapshotCoverage(snapshot: ProcessSnapshotDto): SnapshotResourceCoverage {
+  const observed = snapshot.processes.filter((process) => process.observedInSnapshot);
+  const countValidSamples = (select: (process: ProcessDto) => MetricDto<number>) => ({
+    validSampleCount: observed.filter((process) =>
+      hasTimestampValidValue(select(process), snapshot.sampledAtUnixMs),
+    ).length,
+  });
+
+  return {
+    totalRows: snapshot.processes.length,
+    observedRows: observed.length,
+    retainedRows: snapshot.processes.length - observed.length,
+    scanComplete: snapshot.complete,
+    cpu: countValidSamples((process) => process.cpu),
+    memoryRss: countValidSamples((process) => process.memoryRss),
+    memoryPrivateCommit: countValidSamples((process) => process.memoryPrivateCommit),
+    memoryPrivateWorkingSet: countValidSamples((process) => process.memoryPrivateWorkingSet),
+  };
+}
+
 // Filter supported readings only; the current source does not measure Private Working Set.
 const processMetrics = (process: ProcessDto): readonly MetricDto<number>[] => [
   process.cpu,

@@ -36,6 +36,8 @@ import {
   resolveSelectedProcess,
   pruneCollapsedProcessKeys,
   groupProcessesByApplicationIdentity,
+  snapshotMetricCoverageText,
+  summarizeSnapshotCoverage,
   sortProcesses,
   flattenProcessHierarchy,
   indexProcessHierarchyNodes,
@@ -846,6 +848,10 @@ test("browser fixture requires development mode and explicit preview opt-in", as
 
   await withBrowserContext("production", true, {}, async () => {
     await assert.rejects(getProcessSnapshot(), /Tauri IPC is unavailable/);
+    await assert.rejects(
+      getProcessResourceAggregate(process(), 1),
+      /Tauri IPC is unavailable/,
+    );
   });
 
   await withBrowserContext("development", true, {}, async () => {
@@ -1309,6 +1315,111 @@ test("observation and reading filters distinguish observed, retained, zero, and 
   assert.deepEqual(filterProcesses(rows, "", "observed", "all", 15_000), [observedZero, future, denied]);
   assert.deepEqual(filterProcesses(rows, "", "retained", "all", 15_000), [retained]);
   assert.deepEqual(filterProcesses(rows, "", "all", "unavailable", 15_000), [future, denied]);
+});
+
+test("snapshot coverage counts timestamp-valid observed values including zero and excludes retained or invalid rows", () => {
+  const measuredZero = process({
+    pid: 4_200,
+    cpu: metric(0),
+    memoryRss: metric(0),
+    memoryPrivateCommit: metric(0),
+    memoryPrivateWorkingSet: metric(0),
+  });
+  const agedMeasurement = process({
+    pid: 4_300,
+    startedAtFiletimeTicks: "133485408000000002",
+    cpu: metric(8, 15_000),
+    memoryRss: metric(8, 15_000),
+    memoryPrivateCommit: metric(8, 15_000),
+    memoryPrivateWorkingSet: metric(8, 15_000),
+  });
+  const futureTimestamp = process({
+    pid: 4_400,
+    startedAtFiletimeTicks: "133485408000000003",
+    cpu: metric(5, 20_001),
+    memoryRss: metric(5, 20_001),
+    memoryPrivateCommit: metric(5, 20_001),
+    memoryPrivateWorkingSet: metric(5, 20_001),
+  });
+  const invalidTimestamp = process({
+    pid: 4_500,
+    startedAtFiletimeTicks: "133485408000000004",
+    cpu: metric(3, Number.NaN),
+    memoryRss: metric(3, Number.NaN),
+    memoryPrivateCommit: metric(3, Number.NaN),
+    memoryPrivateWorkingSet: metric(3, Number.NaN),
+  });
+  const missingTimestamp = process({
+    pid: 4_600,
+    startedAtFiletimeTicks: "133485408000000005",
+    cpu: metric(2, null),
+    memoryRss: metric(2, null),
+    memoryPrivateCommit: metric(2, null),
+    memoryPrivateWorkingSet: metric(2, null),
+  });
+  const nonFiniteValue = process({
+    pid: 4_650,
+    startedAtFiletimeTicks: "1334854080000000051",
+    cpu: metric(Number.NaN),
+    memoryRss: metric(Number.POSITIVE_INFINITY),
+    memoryPrivateCommit: metric(Number.NEGATIVE_INFINITY),
+    memoryPrivateWorkingSet: metric(Number.NaN),
+  });
+  const unknown = process({
+    pid: 4_700,
+    startedAtFiletimeTicks: "133485408000000006",
+    cpu: metric<number>(null, 20_000, "Access denied"),
+    memoryRss: metric<number>(null, 20_000, "Access denied"),
+    memoryPrivateCommit: metric<number>(null, 20_000, "Access denied"),
+    memoryPrivateWorkingSet: metric<number>(null, 20_000, "Unavailable"),
+  });
+  const retained = process({
+    pid: 4_800,
+    startedAtFiletimeTicks: "133485408000000007",
+    observedInSnapshot: false,
+  });
+  const snapshot: ProcessSnapshotDto = {
+    sequence: 3,
+    sampledAtUnixMs: 20_000,
+    complete: false,
+    processes: [measuredZero, agedMeasurement, futureTimestamp, invalidTimestamp, missingTimestamp, nonFiniteValue, unknown, retained],
+  };
+
+  assert.deepEqual(summarizeSnapshotCoverage(snapshot), {
+    totalRows: 8,
+    observedRows: 7,
+    retainedRows: 1,
+    scanComplete: false,
+    cpu: { validSampleCount: 2 },
+    memoryRss: { validSampleCount: 2 },
+    memoryPrivateCommit: { validSampleCount: 2 },
+    memoryPrivateWorkingSet: { validSampleCount: 2 },
+  });
+});
+
+test("snapshot coverage reports no observed denominator when only retained rows remain", () => {
+  const snapshot: ProcessSnapshotDto = {
+    sequence: 4,
+    sampledAtUnixMs: 20_000,
+    complete: false,
+    processes: [process({ observedInSnapshot: false })],
+  };
+
+  assert.deepEqual(summarizeSnapshotCoverage(snapshot), {
+    totalRows: 1,
+    observedRows: 0,
+    retainedRows: 1,
+    scanComplete: false,
+    cpu: { validSampleCount: 0 },
+    memoryRss: { validSampleCount: 0 },
+    memoryPrivateCommit: { validSampleCount: 0 },
+    memoryPrivateWorkingSet: { validSampleCount: 0 },
+  });
+});
+
+test("snapshot coverage text marks an empty denominator unavailable and labels row counts", () => {
+  assert.equal(snapshotMetricCoverageText(0, 0), "Unavailable");
+  assert.equal(snapshotMetricCoverageText(2, 3), "2 of 3 rows");
 });
 
 test("name grouping preserves individual process rows and keeps unnamed rows separate", () => {

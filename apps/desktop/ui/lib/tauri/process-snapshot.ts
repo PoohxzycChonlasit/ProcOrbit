@@ -618,7 +618,11 @@ async function invokeProcessSnapshot(
     return parseProcessSnapshot(await invoke(command));
   }
 
-  if (isSyntheticBrowserPreviewActive()) {
+  if (
+    process.env.NODE_ENV === "development"
+    && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
+    && typeof window.__TAURI__?.core?.invoke !== "function"
+  ) {
     const { invokeBrowserPreview } = await import("./browser-preview-fixture.ts");
     return parseProcessSnapshot(await invokeBrowserPreview(command));
   }
@@ -643,15 +647,15 @@ export function refreshProcessSnapshot(): Promise<ProcessSnapshotDto> {
 }
 
 export async function getProcessResourceAggregate(
-  process: Pick<ProcessDto, "pid" | "startedAtFiletimeTicks" | "identityVerified" | "observedInSnapshot">,
+  selectedProcess: Pick<ProcessDto, "pid" | "startedAtFiletimeTicks" | "identityVerified" | "observedInSnapshot">,
   snapshotSequence: number,
 ): Promise<ProcessResourceAggregateDto> {
-  if (!process.observedInSnapshot) {
+  if (!selectedProcess.observedInSnapshot) {
     throw new Error("A resource aggregate requires a process observed in the current snapshot.");
   }
   const startedAtFiletimeTicks = verifiedFiletimeTicks(
-    process.identityVerified,
-    process.startedAtFiletimeTicks,
+    selectedProcess.identityVerified,
+    selectedProcess.startedAtFiletimeTicks,
   );
   if (startedAtFiletimeTicks === null) {
     throw new Error("A resource aggregate requires verified process lifetime identity.");
@@ -664,12 +668,16 @@ export async function getProcessResourceAggregate(
   }
 
   const command = "get_process_resource_aggregate" as const;
-  const args = { pid: process.pid, startedAtFiletimeTicks, snapshotSequence };
+  const args = { pid: selectedProcess.pid, startedAtFiletimeTicks, snapshotSequence };
   const invoke = window.__TAURI__?.core?.invoke;
   if (typeof invoke === "function") {
     return parseProcessResourceAggregate(await invoke(command, args));
   }
-  if (isSyntheticBrowserPreviewActive()) {
+  if (
+    process.env.NODE_ENV === "development"
+    && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
+    && typeof window.__TAURI__?.core?.invoke !== "function"
+  ) {
     const { invokeBrowserPreview } = await import("./browser-preview-fixture.ts");
     return parseProcessResourceAggregate(await invokeBrowserPreview(command, args));
   }
