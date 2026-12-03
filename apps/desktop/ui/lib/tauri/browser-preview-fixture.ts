@@ -1,4 +1,149 @@
-import type { ProcessSnapshotDto } from "./process-snapshot.ts";
+import type {
+  CpuSampleBucketDto,
+  ProcessResourceAggregateDto,
+  ProcessResourceAggregateRequestDto,
+  ProcessSnapshotDto,
+} from "./process-snapshot.ts";
+
+interface SingleMemberFixture {
+  readonly cpu: {
+    readonly value: number;
+    readonly windowStartNs: string;
+    readonly windowEndNs: string;
+    readonly sampledAtUnixMs: number;
+  } | null;
+  readonly cpuStatus?: string;
+  readonly privateCommitBytes: string | null;
+  readonly privateCommitStatus?: string;
+  readonly privateCommitSampledAtUnixMs: number | null;
+  readonly privateWorkingSetStatus: string;
+  readonly scanComplete: boolean;
+}
+
+function singleMemberAggregate(sample: SingleMemberFixture): ProcessResourceAggregateDto {
+  const measuredCpu = sample.cpu !== null;
+  const measuredCommit = sample.privateCommitBytes !== null;
+  const unknownCpu = measuredCpu ? [] : [{ status: sample.cpuStatus ?? "Not sampled", count: 1 }];
+  const unknownCommit = measuredCommit
+    ? []
+    : [{ status: sample.privateCommitStatus ?? "Not sampled", count: 1 }];
+  return {
+    cpu: {
+      memberCount: 1,
+      measuredMemberCount: measuredCpu ? 1 : 0,
+      unknownCounts: unknownCpu,
+      buckets: sample.cpu === null ? [] : [{
+        clockDomainId: "1",
+        windowStartNs: sample.cpu.windowStartNs,
+        windowEndNs: sample.cpu.windowEndNs,
+        logicalProcessorCount: 2,
+        measuredProcessCount: 1,
+        groupMemberCount: 1,
+        sumPercent: sample.cpu.value,
+        overflowed: false,
+        oldestWallSampledAtUnixMs: sample.cpu.sampledAtUnixMs,
+        newestWallSampledAtUnixMs: sample.cpu.sampledAtUnixMs,
+      }],
+      scanComplete: sample.scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+      unresolvedRelationshipCount: 2,
+    },
+    privateCommit: {
+      memberCount: 1,
+      observedMemberCount: 1,
+      measuredMemberCount: measuredCommit ? 1 : 0,
+      unknownCounts: unknownCommit,
+      knownSubtotalBytes: sample.privateCommitBytes,
+      overflowed: false,
+      oldestSampledAtUnixMs: sample.privateCommitSampledAtUnixMs,
+      newestSampledAtUnixMs: sample.privateCommitSampledAtUnixMs,
+      scanComplete: sample.scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+    },
+    privateWorkingSet: {
+      memberCount: 1,
+      observedMemberCount: 1,
+      measuredMemberCount: 0,
+      unknownCounts: [{ status: sample.privateWorkingSetStatus, count: 1 }],
+      knownSubtotalBytes: null,
+      overflowed: false,
+      oldestSampledAtUnixMs: null,
+      newestSampledAtUnixMs: null,
+      scanComplete: sample.scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+    },
+  };
+}
+
+function cpuBucket(
+  windowStartNs: string,
+  windowEndNs: string,
+  sumPercent: number,
+  groupMemberCount: number,
+  sampledAtUnixMs: number,
+): CpuSampleBucketDto {
+  return {
+    clockDomainId: "1",
+    windowStartNs,
+    windowEndNs,
+    logicalProcessorCount: 2,
+    measuredProcessCount: 1,
+    groupMemberCount,
+    sumPercent,
+    overflowed: false,
+    oldestWallSampledAtUnixMs: sampledAtUnixMs,
+    newestWallSampledAtUnixMs: sampledAtUnixMs,
+  };
+}
+
+function twoMemberEditorAggregate(
+  buckets: readonly CpuSampleBucketDto[],
+  commitSubtotalBytes: string,
+  sampledAtUnixMs: number,
+  scanComplete: boolean,
+): ProcessResourceAggregateDto {
+  return {
+    cpu: {
+      memberCount: 2,
+      measuredMemberCount: 2,
+      unknownCounts: [],
+      buckets,
+      scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+      unresolvedRelationshipCount: 2,
+    },
+    privateCommit: {
+      memberCount: 2,
+      observedMemberCount: 2,
+      measuredMemberCount: 2,
+      unknownCounts: [],
+      knownSubtotalBytes: commitSubtotalBytes,
+      overflowed: false,
+      oldestSampledAtUnixMs: sampledAtUnixMs,
+      newestSampledAtUnixMs: sampledAtUnixMs,
+      scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+    },
+    privateWorkingSet: {
+      memberCount: 2,
+      observedMemberCount: 2,
+      measuredMemberCount: 0,
+      unknownCounts: [{ status: "Unavailable", count: 2 }],
+      knownSubtotalBytes: null,
+      overflowed: false,
+      oldestSampledAtUnixMs: null,
+      newestSampledAtUnixMs: null,
+      scanComplete,
+      membershipComplete: false,
+      coverageComplete: false,
+    },
+  };
+}
 
 // Literal IPC response matching the initialized Rust fixture monitor (sequence 2).
 const initialSnapshot = {
@@ -256,6 +401,99 @@ const recoveredSnapshot = {
   ],
 } satisfies ProcessSnapshotDto;
 
+const resourceAggregatesBySnapshot: Readonly<Record<number, Readonly<Record<number, ProcessResourceAggregateDto>>>> = {
+  2: {
+    4_200: singleMemberAggregate({
+      cpu: { value: 17.5, windowStartNs: "10000000000", windowEndNs: "15000000000", sampledAtUnixMs: 15_000 },
+      privateCommitBytes: "91750400",
+      privateCommitSampledAtUnixMs: 15_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: false,
+    }),
+    4_400: singleMemberAggregate({
+      cpu: null,
+      cpuStatus: "Not sampled",
+      privateCommitBytes: null,
+      privateCommitStatus: "Not sampled",
+      privateCommitSampledAtUnixMs: null,
+      privateWorkingSetStatus: "Not sampled",
+      scanComplete: false,
+    }),
+    4_500: singleMemberAggregate({
+      cpu: null,
+      cpuStatus: "Not sampled",
+      privateCommitBytes: null,
+      privateCommitStatus: "Not sampled",
+      privateCommitSampledAtUnixMs: null,
+      privateWorkingSetStatus: "Not sampled",
+      scanComplete: false,
+    }),
+  },
+  3: {
+    4_200: twoMemberEditorAggregate([
+      cpuBucket("10000000000", "20000000000", 5, 2, 20_000),
+      cpuBucket("15000000000", "20000000000", 17.5, 2, 20_000),
+    ], "102760448", 20_000, true),
+    4_300: singleMemberAggregate({
+      cpu: { value: 5, windowStartNs: "10000000000", windowEndNs: "20000000000", sampledAtUnixMs: 20_000 },
+      privateCommitBytes: "2097152",
+      privateCommitSampledAtUnixMs: 20_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+    4_400: singleMemberAggregate({
+      cpu: { value: 0, windowStartNs: "10000000000", windowEndNs: "20000000000", sampledAtUnixMs: 20_000 },
+      privateCommitBytes: "0",
+      privateCommitSampledAtUnixMs: 20_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+    4_500: singleMemberAggregate({
+      cpu: { value: 0, windowStartNs: "10000000000", windowEndNs: "20000000000", sampledAtUnixMs: 20_000 },
+      privateCommitBytes: "4194304",
+      privateCommitSampledAtUnixMs: 20_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+  },
+  4: {
+    4_200: singleMemberAggregate({
+      cpu: { value: 17.5, windowStartNs: "20000000000", windowEndNs: "25000000000", sampledAtUnixMs: 25_000 },
+      privateCommitBytes: "110100480",
+      privateCommitSampledAtUnixMs: 25_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: false,
+    }),
+  },
+  5: {
+    4_200: twoMemberEditorAggregate([
+      cpuBucket("20000000000", "30000000000", 10, 2, 30_000),
+      cpuBucket("25000000000", "30000000000", 20, 2, 30_000),
+    ], "124780544", 30_000, true),
+    4_300: singleMemberAggregate({
+      cpu: { value: 10, windowStartNs: "20000000000", windowEndNs: "30000000000", sampledAtUnixMs: 30_000 },
+      privateCommitBytes: "4194304",
+      privateCommitSampledAtUnixMs: 30_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+    4_400: singleMemberAggregate({
+      cpu: { value: 0, windowStartNs: "20000000000", windowEndNs: "30000000000", sampledAtUnixMs: 30_000 },
+      privateCommitBytes: "0",
+      privateCommitSampledAtUnixMs: 30_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+    4_500: singleMemberAggregate({
+      cpu: { value: 0, windowStartNs: "20000000000", windowEndNs: "30000000000", sampledAtUnixMs: 30_000 },
+      privateCommitBytes: "6291456",
+      privateCommitSampledAtUnixMs: 30_000,
+      privateWorkingSetStatus: "Unavailable",
+      scanComplete: true,
+    }),
+  },
+};
+
 const refreshOutcomes: readonly (ProcessSnapshotDto | Error)[] = [
   completeSnapshot,
   partialSnapshot,
@@ -267,9 +505,27 @@ let currentSnapshot: ProcessSnapshotDto = initialSnapshot;
 let nextRefreshOutcome = 0;
 
 export async function invokeBrowserPreview(
-  command: "get_process_snapshot" | "refresh_process_snapshot",
-): Promise<ProcessSnapshotDto> {
+  command: "get_process_snapshot" | "refresh_process_snapshot" | "get_process_resource_aggregate",
+  args?: ProcessResourceAggregateRequestDto,
+): Promise<ProcessSnapshotDto | ProcessResourceAggregateDto> {
   if (command === "get_process_snapshot") return currentSnapshot;
+
+  if (command === "get_process_resource_aggregate") {
+    if (!args) throw new Error("resource aggregate request is missing its process identity");
+    if (args.snapshotSequence !== currentSnapshot.sequence) {
+      throw new Error("resource aggregate request refers to a stale snapshot sequence");
+    }
+    const process = currentSnapshot.processes.find((candidate) => candidate.pid === args.pid);
+    if (!process
+        || !process.observedInSnapshot
+        || !process.identityVerified
+        || process.startedAtFiletimeTicks !== args.startedAtFiletimeTicks) {
+      throw new Error("resource aggregate request does not match a current process lifetime");
+    }
+    const aggregate = resourceAggregatesBySnapshot[currentSnapshot.sequence]?.[args.pid];
+    if (!aggregate) throw new Error("resource aggregate is unavailable in this preview fixture");
+    return aggregate;
+  }
 
   const outcome = refreshOutcomes[nextRefreshOutcome];
   nextRefreshOutcome += 1;

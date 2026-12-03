@@ -5,11 +5,11 @@
   "type": "module",
   "scripts": {
     "dev:preview": "node --input-type=module -e \"import { spawn } from 'node:child_process'; const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev', '--hostname', '127.0.0.1', '--port', '4173'], { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'development', NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW: '1' } }); for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal)); child.on('exit', (code) => process.exit(code ?? 1));\"",
-    "prebuild": "node --input-type=module -e \"import{rmSync}from'node:fs';rmSync('out',{recursive:true,force:true})\"",
-    "build": "next build",
+    "build": "node scripts/build-output-policy.mjs --run",
+    "build:isolated": "node scripts/build-output-policy.mjs --isolated --run",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/process-view.test.ts",
-    "tauri:build": "npm run build && cargo build --manifest-path ../../../Cargo.toml --locked --package procorbit-desktop-fixture"
+    "test": "node --experimental-strip-types --test tests/process-view.test.ts tests/build-output-policy.test.mjs",
+    "tauri:build": "node scripts/build-output-policy.mjs --tauri && npm run build && cargo build --manifest-path ../../../Cargo.toml --locked --package procorbit-desktop-fixture"
   },
   "dependencies": {
     "clsx": "2.1.1",

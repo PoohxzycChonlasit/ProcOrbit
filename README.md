@@ -101,15 +101,23 @@ data directory.
 
 ### Rust desktop fixture UI
 
-The frontend lives in `apps/desktop/ui`; its static export is written to
-`apps/desktop/ui/out` and embedded by the Tauri fixture. From that directory,
-run `npm ci` once when setting up the local environment, then use
-`npm run typecheck`, `npm test`, and `npm run tauri:build`. The Tauri build
-script exports the frontend before compiling the fixture crate. The UI passively
+The frontend lives in `apps/desktop/ui`; the Tauri fixture embeds the static
+export from `apps/desktop/ui/out`. Build hooks refuse to replace that directory
+unless `PROCORBIT_ALLOW_OUT_REGENERATION=1` is explicitly set. For isolated
+verification, set `PROCORBIT_NEXT_ISOLATED_DIST_DIR` to a fresh
+`.next-procorbit-<unique-run-id>` path and run `npm run build:isolated`; this
+keeps `out` untouched and rejects an existing destination. The Tauri build
+rejects isolated-export mode before Cargo runs, so it cannot silently package
+stale `out` assets. From the UI directory, run `npm ci` once when setting up
+the local environment, then use `npm run typecheck`, `npm test`, and the
+appropriately authorized build command. The UI passively
 reads the last accepted fixture snapshot and offers an explicit refresh that
-consumes one deterministic synthetic observation. Both commands remain
-disconnected from the Windows source and do not establish native Windows
-acceptance or live-process behavior.
+consumes one deterministic synthetic observation. The Process Inspector also
+requests a read-only Rust summary for the selected verified process lifetime
+and current snapshot sequence. It keeps CPU sampling windows separate and
+labels private-memory totals as coverage-aware known subtotals; it never sums
+RSS. All three commands remain disconnected from the Windows source and do
+not establish native Windows acceptance or live-process behavior.
 
 See [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md)
 for repository guidance and the current runtime/testability boundaries.

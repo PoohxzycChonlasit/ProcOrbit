@@ -1,8 +1,8 @@
 use std::sync::Mutex;
 
 use procorbit_core::{
-    CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, ProcessIdentity,
-    ProcessRelationships, ProcessSnapshot,
+    CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, PrivateMemoryKind,
+    ProcessIdentity, ProcessRelationships, ProcessSnapshot,
 };
 use serde::Serialize;
 use tauri::{State, WebviewWindow};
@@ -40,6 +40,65 @@ struct MetricResponse<T> {
     value: Option<T>,
     sampled_at_unix_ms: Option<u64>,
     status: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceAggregateResponse {
+    cpu: CpuAggregateResponse,
+    private_commit: PrivateMemoryAggregateResponse,
+    private_working_set: PrivateMemoryAggregateResponse,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnknownCountResponse {
+    status: &'static str,
+    count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CpuAggregateResponse {
+    member_count: usize,
+    measured_member_count: usize,
+    unknown_counts: Vec<UnknownCountResponse>,
+    buckets: Vec<CpuBucketResponse>,
+    scan_complete: bool,
+    membership_complete: bool,
+    coverage_complete: bool,
+    unresolved_relationship_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CpuBucketResponse {
+    clock_domain_id: String,
+    window_start_ns: String,
+    window_end_ns: String,
+    logical_processor_count: u32,
+    measured_process_count: usize,
+    group_member_count: usize,
+    sum_percent: Option<f64>,
+    overflowed: bool,
+    oldest_wall_sampled_at_unix_ms: Option<u64>,
+    newest_wall_sampled_at_unix_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrivateMemoryAggregateResponse {
+    member_count: usize,
+    observed_member_count: usize,
+    measured_member_count: usize,
+    unknown_counts: Vec<UnknownCountResponse>,
+    known_subtotal_bytes: Option<String>,
+    overflowed: bool,
+    oldest_sampled_at_unix_ms: Option<u64>,
+    newest_sampled_at_unix_ms: Option<u64>,
+    scan_complete: bool,
+    membership_complete: bool,
+    coverage_complete: bool,
 }
 
 #[derive(Serialize)]
@@ -223,6 +282,141 @@ impl SnapshotResponse {
     }
 }
 
+impl From<procorbit_core::CpuAggregate> for CpuAggregateResponse {
+    fn from(aggregate: procorbit_core::CpuAggregate) -> Self {
+        let scan_complete = aggregate.scan_complete();
+        let membership_complete = aggregate.membership_complete();
+        Self {
+            member_count: aggregate.process_count(),
+            measured_member_count: aggregate.measured_process_count(),
+            unknown_counts: unknown_counts_response(|status| aggregate.unknown_count(status)),
+            buckets: aggregate
+                .buckets()
+                .iter()
+                .map(|bucket| {
+                    let window = bucket.window();
+                    CpuBucketResponse {
+                        clock_domain_id: window.clock_domain().value().to_string(),
+                        window_start_ns: window.start_ns().to_string(),
+                        window_end_ns: window.end_ns().to_string(),
+                        logical_processor_count: bucket.normalization().logical_cpu_count(),
+                        measured_process_count: bucket.process_count(),
+                        group_member_count: bucket.group_member_count(),
+                        sum_percent: bucket.sum().map(|sum| sum.value()),
+                        overflowed: bucket.overflowed(),
+                        oldest_wall_sampled_at_unix_ms: bucket.oldest_wall_sampled_at_unix_ms(),
+                        newest_wall_sampled_at_unix_ms: bucket.newest_wall_sampled_at_unix_ms(),
+                    }
+                })
+                .collect(),
+            scan_complete,
+            membership_complete,
+            coverage_complete: scan_complete
+                && membership_complete
+                && aggregate.measured_process_count() == aggregate.observed_member_count(),
+            unresolved_relationship_count: aggregate.unresolved_relationship_count(),
+        }
+    }
+}
+
+impl From<procorbit_core::PrivateMemoryAggregate> for PrivateMemoryAggregateResponse {
+    fn from(aggregate: procorbit_core::PrivateMemoryAggregate) -> Self {
+        Self {
+            member_count: aggregate.member_count(),
+            observed_member_count: aggregate.observed_member_count(),
+            measured_member_count: aggregate.measured_member_count(),
+            unknown_counts: unknown_counts_response(|status| aggregate.unknown_count(status)),
+            known_subtotal_bytes: aggregate
+                .known_sum()
+                .map(|subtotal| subtotal.value().to_string()),
+            overflowed: aggregate.overflowed(),
+            oldest_sampled_at_unix_ms: aggregate.oldest_sampled_at_unix_ms(),
+            newest_sampled_at_unix_ms: aggregate.newest_sampled_at_unix_ms(),
+            scan_complete: aggregate.scan_complete(),
+            membership_complete: aggregate.membership_complete(),
+            coverage_complete: aggregate.coverage_complete(),
+        }
+    }
+}
+
+fn unknown_counts_response(
+    count_for_status: impl Fn(MetricStatus) -> usize,
+) -> Vec<UnknownCountResponse> {
+    const STATUSES: [MetricStatus; 11] = [
+        MetricStatus::AccessDenied,
+        MetricStatus::Unavailable,
+        MetricStatus::WaitingForSecondSample,
+        MetricStatus::WaitingForFreshBaseline,
+        MetricStatus::IdentityUnverified,
+        MetricStatus::CounterReset,
+        MetricStatus::ClockDomainChanged,
+        MetricStatus::CpuCounterUnitChanged,
+        MetricStatus::NormalizationBasisChanged,
+        MetricStatus::InvalidSamplingInterval,
+        MetricStatus::NotSampled,
+    ];
+
+    STATUSES
+        .into_iter()
+        .filter_map(|status| {
+            let count = count_for_status(status);
+            (count > 0).then_some(UnknownCountResponse {
+                status: status.label(),
+                count,
+            })
+        })
+        .collect()
+}
+
+fn resource_aggregate_for_snapshot(
+    snapshot: &ProcessSnapshot,
+    pid: u32,
+    started_at_filetime_ticks: &str,
+    snapshot_sequence: u64,
+) -> Result<ResourceAggregateResponse, String> {
+    let ticks = started_at_filetime_ticks
+        .parse::<u64>()
+        .map_err(|_| "startedAtFiletimeTicks must be a canonical decimal FILETIME".to_owned())?;
+    if ticks == 0 || ticks.to_string() != started_at_filetime_ticks {
+        return Err(
+            "startedAtFiletimeTicks must be a canonical nonzero decimal FILETIME".to_owned(),
+        );
+    }
+    if snapshot.sequence() != snapshot_sequence {
+        return Err("snapshot sequence is stale".to_owned());
+    }
+    if !snapshot.was_observed(pid) {
+        return Err("process was not observed in the current snapshot".to_owned());
+    }
+
+    let identity = ProcessIdentity::from_filetime_ticks(pid, Some(ticks));
+    if !identity.is_verified()
+        || !snapshot
+            .processes()
+            .iter()
+            .any(|process| process.identity() == identity)
+    {
+        return Err("process lifetime identity does not match the current snapshot".to_owned());
+    }
+
+    let relationships = ProcessRelationships::new(snapshot);
+    let cpu = relationships
+        .cpu_aggregate(identity)
+        .ok_or_else(|| "process identity cannot be an aggregate root".to_owned())?;
+    let private_commit = relationships
+        .private_memory_aggregate(identity, PrivateMemoryKind::Commit)
+        .ok_or_else(|| "process identity cannot be an aggregate root".to_owned())?;
+    let private_working_set = relationships
+        .private_memory_aggregate(identity, PrivateMemoryKind::WorkingSet)
+        .ok_or_else(|| "process identity cannot be an aggregate root".to_owned())?;
+
+    Ok(ResourceAggregateResponse {
+        cpu: cpu.into(),
+        private_commit: private_commit.into(),
+        private_working_set: private_working_set.into(),
+    })
+}
+
 impl ProcessResponse {
     fn from_sample(
         sample: &procorbit_core::ProcessSample,
@@ -311,11 +505,33 @@ pub(crate) fn refresh_process_snapshot(
     refresh_snapshot(&mut monitor)
 }
 
+#[tauri::command]
+pub(crate) fn get_process_resource_aggregate(
+    window: WebviewWindow,
+    state: State<'_, Mutex<FixtureMonitor>>,
+    pid: u32,
+    started_at_filetime_ticks: String,
+    snapshot_sequence: u64,
+) -> Result<ResourceAggregateResponse, String> {
+    if !allows_fixture_snapshot(window.label()) {
+        return Err("resource aggregate is only available to the main window".to_owned());
+    }
+
+    let monitor = state
+        .lock()
+        .map_err(|_| "fixture application state is unavailable".to_owned())?;
+    let snapshot = monitor
+        .state()
+        .snapshot()
+        .ok_or_else(|| "fixture snapshot is unavailable".to_owned())?;
+    resource_aggregate_for_snapshot(snapshot, pid, &started_at_filetime_ticks, snapshot_sequence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot, cpu_response,
-        current_snapshot, refresh_snapshot,
+        current_snapshot, refresh_snapshot, resource_aggregate_for_snapshot,
     };
     use crate::fixture::initialized_monitor;
     use procorbit_core::{Metric, MetricStatus, ParentResolution, ProcessIdentity};
@@ -332,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_capability_is_limited_to_main_and_the_two_fixture_commands() {
+    fn fixture_capability_is_limited_to_main_and_the_three_fixture_commands() {
         let capability: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/main-fixture.json")).unwrap();
 
@@ -341,7 +557,8 @@ mod tests {
             capability["permissions"],
             serde_json::json!([
                 "allow-get-process-snapshot",
-                "allow-refresh-process-snapshot"
+                "allow-refresh-process-snapshot",
+                "allow-get-process-resource-aggregate"
             ])
         );
     }
@@ -600,6 +817,132 @@ mod tests {
         assert_eq!(
             mismatch["observedParent"]["startedAtFiletimeTicks"],
             "133485408000000002"
+        );
+    }
+
+    #[test]
+    fn resource_aggregate_command_serializes_exact_subtree_and_rejects_stale_requests() {
+        let mut monitor = initialized_monitor().unwrap();
+        let editor_ticks = "133485408000000001";
+
+        let partial_snapshot = monitor.state().snapshot().unwrap();
+        let partial = serde_json::to_value(
+            resource_aggregate_for_snapshot(
+                partial_snapshot,
+                4_200,
+                editor_ticks,
+                partial_snapshot.sequence(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(partial["cpu"]["memberCount"], 1);
+        assert_eq!(partial["cpu"]["scanComplete"], false);
+        assert_eq!(partial["cpu"]["coverageComplete"], false);
+        assert_eq!(partial["privateCommit"]["memberCount"], 1);
+        assert_eq!(partial["privateCommit"]["knownSubtotalBytes"], "91750400");
+        assert_eq!(
+            partial["privateWorkingSet"]["knownSubtotalBytes"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            partial["privateWorkingSet"]["unknownCounts"],
+            serde_json::json!([{ "status": "Unavailable", "count": 1 }])
+        );
+        assert!(
+            resource_aggregate_for_snapshot(
+                partial_snapshot,
+                4_300,
+                "133485408000000002",
+                partial_snapshot.sequence(),
+            )
+            .is_err(),
+            "a retained child is not a current aggregate root"
+        );
+
+        let complete_response = refresh_snapshot(&mut monitor).unwrap();
+        let complete_snapshot = monitor.state().snapshot().unwrap();
+        assert!(complete_response.complete);
+        let complete = serde_json::to_value(
+            resource_aggregate_for_snapshot(
+                complete_snapshot,
+                4_200,
+                editor_ticks,
+                complete_snapshot.sequence(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(complete.as_object().unwrap().len(), 3);
+
+        let cpu = &complete["cpu"];
+        assert_eq!(cpu["memberCount"], 2);
+        assert_eq!(cpu["measuredMemberCount"], 2);
+        assert_eq!(cpu["scanComplete"], true);
+        assert_eq!(cpu["buckets"].as_array().unwrap().len(), 2);
+        let buckets = cpu["buckets"].as_array().unwrap();
+        let child_bucket = buckets
+            .iter()
+            .find(|bucket| bucket["windowStartNs"] == "10000000000")
+            .unwrap();
+        assert_eq!(child_bucket["clockDomainId"], "1");
+        assert_eq!(child_bucket["windowEndNs"], "20000000000");
+        assert_eq!(child_bucket["logicalProcessorCount"], 2);
+        assert_eq!(child_bucket["measuredProcessCount"], 1);
+        assert_eq!(child_bucket["groupMemberCount"], 2);
+        assert_eq!(child_bucket["sumPercent"], 5.0);
+        let editor_bucket = buckets
+            .iter()
+            .find(|bucket| bucket["windowStartNs"] == "15000000000")
+            .unwrap();
+        assert_eq!(editor_bucket["windowEndNs"], "20000000000");
+        assert_eq!(editor_bucket["measuredProcessCount"], 1);
+        assert_eq!(editor_bucket["groupMemberCount"], 2);
+        assert_eq!(editor_bucket["sumPercent"], 17.5);
+
+        assert_eq!(complete["privateCommit"]["memberCount"], 2);
+        assert_eq!(complete["privateCommit"]["measuredMemberCount"], 2);
+        assert_eq!(complete["privateCommit"]["knownSubtotalBytes"], "102760448");
+        assert_eq!(complete["privateWorkingSet"]["memberCount"], 2);
+        assert_eq!(complete["privateWorkingSet"]["measuredMemberCount"], 0);
+        assert_eq!(
+            complete["privateWorkingSet"]["knownSubtotalBytes"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            complete["privateWorkingSet"]["unknownCounts"],
+            serde_json::json!([{ "status": "Unavailable", "count": 2 }])
+        );
+
+        assert!(
+            resource_aggregate_for_snapshot(
+                complete_snapshot,
+                4_200,
+                editor_ticks,
+                complete_snapshot.sequence() - 1,
+            )
+            .is_err(),
+            "a stale snapshot sequence is rejected"
+        );
+        assert!(
+            resource_aggregate_for_snapshot(
+                complete_snapshot,
+                4_200,
+                "133485408000000002",
+                complete_snapshot.sequence(),
+            )
+            .is_err(),
+            "a different lifetime identity is rejected"
+        );
+        assert!(
+            resource_aggregate_for_snapshot(
+                complete_snapshot,
+                4_200,
+                "0133485408000000001",
+                complete_snapshot.sequence(),
+            )
+            .is_err(),
+            "non-canonical FILETIME strings are rejected"
         );
     }
 

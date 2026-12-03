@@ -1,4 +1,4 @@
-import type { MetricDto } from "./tauri/process-snapshot";
+import type { CpuSampleBucketDto, MetricDto } from "./tauri/process-snapshot";
 
 export const RSS_MEMORY_LABEL = "Working Set / RSS";
 export const PRIVATE_COMMIT_LABEL = "Private Commit";
@@ -14,10 +14,54 @@ export function formatCpuPercent(value: number): string {
   return `${resourceValueFormatter.format(value)}%`;
 }
 
+export function cpuAggregateBucketKey(
+  bucket: Pick<CpuSampleBucketDto, "clockDomainId" | "windowStartNs" | "windowEndNs" | "logicalProcessorCount">,
+): string {
+  return JSON.stringify([
+    bucket.clockDomainId,
+    bucket.windowStartNs,
+    bucket.windowEndNs,
+    bucket.logicalProcessorCount,
+  ]);
+}
+
 export function formatMemoryBytes(bytes: number): string {
   const mebibytes = bytes / (1024 * 1024);
   if (mebibytes > 0 && mebibytes < 0.05) return "<0.1 MiB";
   return `${resourceValueFormatter.format(mebibytes)} MiB`;
+}
+
+export function formatExactMemoryBytes(bytes: string | null): string | null {
+  if (bytes === null || !/^(0|[1-9]\d*)$/.test(bytes)) return null;
+  let value: bigint;
+  try {
+    value = BigInt(bytes);
+  } catch {
+    return null;
+  }
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  let unit = 0;
+  let divisor = 1n;
+  while (value >= divisor * 1024n && unit < units.length - 1) {
+    divisor *= 1024n;
+    unit += 1;
+  }
+  if (unit === 0) return `${value.toString()} B`;
+  const tenths = (value * 10n + divisor / 2n) / divisor;
+  return `${tenths / 10n}.${tenths % 10n} ${units[unit]}`;
+}
+
+export function formatMonotonicWindowDuration(startNs: string, endNs: string): string | null {
+  if (!/^(0|[1-9]\d*)$/.test(startNs) || !/^(0|[1-9]\d*)$/.test(endNs)) return null;
+  try {
+    const duration = BigInt(endNs) - BigInt(startNs);
+    if (duration <= 0n) return null;
+    const tenths = (duration + 50_000_000n) / 100_000_000n;
+    if (tenths === 0n) return "<0.1 s";
+    return `${tenths / 10n}.${tenths % 10n} s`;
+  } catch {
+    return null;
+  }
 }
 
 export type MetricTimestampState =

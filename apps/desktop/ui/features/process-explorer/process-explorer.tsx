@@ -372,6 +372,7 @@ export function ProcessExplorer() {
           process={selectedProcess}
           processes={snapshot?.processes ?? []}
           snapshotAtUnixMs={snapshot?.sampledAtUnixMs ?? Number.NaN}
+          snapshotSequence={snapshot?.sequence ?? 0}
           compact={compact}
           closeButtonRef={closeButton}
           panelRef={inspectorPanel}

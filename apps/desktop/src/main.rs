@@ -20,7 +20,8 @@ fn main() {
         .manage(Mutex::new(monitor))
         .invoke_handler(tauri::generate_handler![
             commands::get_process_snapshot,
-            commands::refresh_process_snapshot
+            commands::refresh_process_snapshot,
+            commands::get_process_resource_aggregate
         ])
         .setup(move |app| {
             let windows = &app.config().app.windows;

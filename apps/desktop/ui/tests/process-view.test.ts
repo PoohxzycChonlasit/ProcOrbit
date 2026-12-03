@@ -3,22 +3,29 @@ import test from "node:test";
 
 import {
   getProcessSnapshot,
+  getProcessResourceAggregate,
   parseProcessSnapshot,
+  parseProcessResourceAggregate,
   refreshProcessSnapshot,
 } from "../lib/tauri/process-snapshot.ts";
 import {
   getMetricTimestampState,
   formatCpuPercent,
+  formatExactMemoryBytes,
   formatMemoryBytes,
+  formatMonotonicWindowDuration,
   metricTimestampText,
   metricValueText,
   PRIVATE_COMMIT_LABEL,
   PRIVATE_WORKING_SET_LABEL,
   RSS_MEMORY_LABEL,
+  cpuAggregateBucketKey,
 } from "../lib/metric-presentation.ts";
 import {
   observationText,
   processIdentityKey,
+  resourceAggregateRequestKey,
+  selectResourceAggregateState,
 } from "../lib/process-presentation.ts";
 import {
   filterProcesses,
@@ -64,6 +71,70 @@ const exactParent = (pid: number, startedAtFiletimeTicks: string) => ({
   pid,
   startedAtFiletimeTicks,
 });
+
+const resourceAggregatePayload = {
+  cpu: {
+    memberCount: 2,
+    measuredMemberCount: 2,
+    unknownCounts: [],
+    buckets: [
+      {
+        clockDomainId: "1",
+        windowStartNs: "10000000000",
+        windowEndNs: "20000000000",
+        logicalProcessorCount: 2,
+        measuredProcessCount: 1,
+        groupMemberCount: 2,
+        sumPercent: 5,
+        overflowed: false,
+        oldestWallSampledAtUnixMs: 10_000,
+        newestWallSampledAtUnixMs: 20_000,
+      },
+      {
+        clockDomainId: "1",
+        windowStartNs: "15000000000",
+        windowEndNs: "20000000000",
+        logicalProcessorCount: 2,
+        measuredProcessCount: 1,
+        groupMemberCount: 2,
+        sumPercent: 17.5,
+        overflowed: false,
+        oldestWallSampledAtUnixMs: 15_000,
+        newestWallSampledAtUnixMs: 20_000,
+      },
+    ],
+    scanComplete: true,
+    membershipComplete: false,
+    coverageComplete: false,
+    unresolvedRelationshipCount: 2,
+  },
+  privateCommit: {
+    memberCount: 2,
+    observedMemberCount: 2,
+    measuredMemberCount: 2,
+    unknownCounts: [],
+    knownSubtotalBytes: "102760448",
+    overflowed: false,
+    oldestSampledAtUnixMs: 20_000,
+    newestSampledAtUnixMs: 20_000,
+    scanComplete: true,
+    membershipComplete: false,
+    coverageComplete: false,
+  },
+  privateWorkingSet: {
+    memberCount: 2,
+    observedMemberCount: 2,
+    measuredMemberCount: 0,
+    unknownCounts: [{ status: "Unavailable", count: 2 }],
+    knownSubtotalBytes: null,
+    overflowed: false,
+    oldestSampledAtUnixMs: null,
+    newestSampledAtUnixMs: null,
+    scanComplete: true,
+    membershipComplete: false,
+    coverageComplete: false,
+  },
+};
 
 test("relationship hierarchy nests only exact observed lifetime links", () => {
   const editor = process({
@@ -330,6 +401,179 @@ test("row observation is distinct from metric status", () => {
   assert.equal(observationText(false), "Retained · stale");
 });
 
+test("resource aggregate decoding preserves exact windows, subtotal bytes, and incompatible buckets", () => {
+  const decoded = parseProcessResourceAggregate(resourceAggregatePayload);
+
+  assert.equal(decoded.cpu.buckets.length, 2, "different monotonic windows remain separate");
+  assert.equal(decoded.cpu.buckets[0]?.windowStartNs, "10000000000");
+  assert.equal(decoded.cpu.buckets[1]?.windowStartNs, "15000000000");
+  assert.equal(decoded.cpu.buckets[0]?.sumPercent, 5);
+  assert.equal(decoded.cpu.buckets[1]?.sumPercent, 17.5);
+  assert.equal(decoded.cpu.buckets[0]?.groupMemberCount, 2);
+  assert.equal(decoded.cpu.buckets[0]?.measuredProcessCount, 1);
+  assert.equal(decoded.privateCommit.knownSubtotalBytes, "102760448");
+  assert.equal(decoded.privateWorkingSet.knownSubtotalBytes, null);
+  assert.deepEqual(decoded.privateWorkingSet.unknownCounts, [{ status: "Unavailable", count: 2 }]);
+  assert.equal(decoded.privateCommit.coverageComplete, false);
+});
+
+test("resource aggregate view state is bound to the selected lifetime and snapshot", () => {
+  const selected = process();
+  const selectedKey = resourceAggregateRequestKey(selected, 7);
+  type TestState = { readonly kind: "ready" | "loading" | "unavailable" };
+  const readyState: TestState = { kind: "ready" };
+  const loadingState: TestState = { kind: "loading" };
+  const retainedState: TestState = { kind: "unavailable" };
+
+  assert.equal(selectResourceAggregateState(selectedKey, selectedKey, readyState, loadingState), readyState);
+  assert.notEqual(resourceAggregateRequestKey(process({ pid: selected.pid + 1 }), 7), selectedKey);
+  assert.equal(
+    selectResourceAggregateState(
+      selectedKey,
+      resourceAggregateRequestKey(selected, 8),
+      readyState,
+      loadingState,
+    ),
+    loadingState,
+  );
+  const retainedKey = resourceAggregateRequestKey(process({ observedInSnapshot: false }), 7);
+  assert.notEqual(retainedKey, selectedKey);
+  assert.equal(
+    selectResourceAggregateState(selectedKey, retainedKey, readyState, retainedState),
+    retainedState,
+  );
+  assert.equal(resourceAggregateRequestKey(null, 7), null);
+});
+
+test("CPU aggregate bucket keys include the logical processor normalization basis", () => {
+  const bucket = resourceAggregatePayload.cpu.buckets[0]!;
+  assert.equal(cpuAggregateBucketKey(bucket), cpuAggregateBucketKey({ ...bucket }));
+  assert.notEqual(
+    cpuAggregateBucketKey(bucket),
+    cpuAggregateBucketKey({ ...bucket, logicalProcessorCount: bucket.logicalProcessorCount + 1 }),
+  );
+});
+
+test("resource aggregate decoding keeps measured zero distinct from unavailable memory", () => {
+  const measuredZero = {
+    ...resourceAggregatePayload,
+    privateCommit: {
+      ...resourceAggregatePayload.privateCommit,
+      memberCount: 1,
+      observedMemberCount: 1,
+      measuredMemberCount: 1,
+      knownSubtotalBytes: "0",
+      oldestSampledAtUnixMs: 20_000,
+      newestSampledAtUnixMs: 20_000,
+      membershipComplete: true,
+      coverageComplete: true,
+    },
+  };
+  const unavailable = {
+    ...resourceAggregatePayload,
+    privateCommit: {
+      ...resourceAggregatePayload.privateCommit,
+      memberCount: 1,
+      observedMemberCount: 1,
+      measuredMemberCount: 0,
+      unknownCounts: [{ status: "Access denied", count: 1 }],
+      knownSubtotalBytes: null,
+      oldestSampledAtUnixMs: null,
+      newestSampledAtUnixMs: null,
+      membershipComplete: true,
+      coverageComplete: false,
+    },
+  };
+
+  assert.equal(parseProcessResourceAggregate(measuredZero).privateCommit.knownSubtotalBytes, "0");
+  assert.equal(parseProcessResourceAggregate(unavailable).privateCommit.knownSubtotalBytes, null);
+});
+
+test("aggregate memory and monotonic window labels preserve exact decimal inputs", () => {
+  assert.equal(formatExactMemoryBytes("0"), "0 B");
+  assert.equal(formatExactMemoryBytes("9007199254740993"), "8.0 PiB");
+  assert.equal(formatExactMemoryBytes(null), null);
+  assert.equal(formatExactMemoryBytes("1e6"), null);
+  assert.equal(formatMonotonicWindowDuration("10000000000", "20000000000"), "10.0 s");
+  assert.equal(formatMonotonicWindowDuration("1", "10000000"), "<0.1 s");
+  assert.equal(formatMonotonicWindowDuration("20000000000", "10000000000"), null);
+});
+
+test("aggregate measurement timestamps retain future and invalid states", () => {
+  const futurePayload = {
+    ...resourceAggregatePayload,
+    cpu: {
+      ...resourceAggregatePayload.cpu,
+      buckets: resourceAggregatePayload.cpu.buckets.map((bucket, index) => index === 0
+        ? { ...bucket, newestWallSampledAtUnixMs: 20_001 }
+        : bucket),
+    },
+  };
+  const future = parseProcessResourceAggregate(futurePayload);
+  assert.equal(
+    getMetricTimestampState(20_000, future.cpu.buckets[0]?.newestWallSampledAtUnixMs ?? null).kind,
+    "future",
+  );
+
+  const invalidPayload = {
+    ...resourceAggregatePayload,
+    cpu: {
+      ...resourceAggregatePayload.cpu,
+      buckets: resourceAggregatePayload.cpu.buckets.map((bucket, index) => index === 0
+        ? { ...bucket, newestWallSampledAtUnixMs: "invalid" }
+        : bucket),
+    },
+  };
+  const invalid = parseProcessResourceAggregate(invalidPayload);
+  assert.equal(
+    getMetricTimestampState(20_000, invalid.cpu.buckets[0]?.newestWallSampledAtUnixMs ?? null).kind,
+    "invalid",
+  );
+});
+
+test("resource aggregate IPC is identity- and snapshot-scoped without numeric FILETIME conversion", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      __TAURI__: {
+        core: {
+          invoke: async (command: string, args?: unknown) => {
+            calls.push({ command, args });
+            return resourceAggregatePayload;
+          },
+        },
+      },
+    },
+  });
+
+  try {
+    const result = await getProcessResourceAggregate(process(), 3);
+    assert.equal(result.privateCommit.knownSubtotalBytes, "102760448");
+    assert.deepEqual(calls, [{
+      command: "get_process_resource_aggregate",
+      args: {
+        pid: 4_200,
+        startedAtFiletimeTicks: "133485408000000001",
+        snapshotSequence: 3,
+      },
+    }]);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+
+  await assert.rejects(
+    getProcessResourceAggregate(process({ observedInSnapshot: false }), 3),
+    /observed/i,
+  );
+  await assert.rejects(
+    getProcessResourceAggregate(process({ identityVerified: false, startedAtFiletimeTicks: null }), 3),
+    /identity/i,
+  );
+});
+
 test("IPC decoding preserves FILETIME as a decimal string", () => {
   const ticks = "133485408000000001";
   const decoded = parseProcessSnapshot({
@@ -481,6 +725,20 @@ test("browser fixture requires development mode and explicit preview opt-in", as
       kind: "notObserved",
       reason: "ChildNotObserved",
     });
+
+    const editor = initial.processes.find((row) => row.pid === 4_200);
+    assert.ok(editor);
+    const resources = await getProcessResourceAggregate(editor, initial.sequence);
+    assert.equal(resources.cpu.memberCount, 1, "the stale child is excluded from the current subtree");
+    assert.equal(resources.cpu.scanComplete, false);
+    assert.equal(resources.privateCommit.knownSubtotalBytes, "91750400");
+    assert.equal(resources.privateWorkingSet.knownSubtotalBytes, null);
+    assert.deepEqual(resources.privateWorkingSet.unknownCounts, [{ status: "Unavailable", count: 1 }]);
+    await assert.rejects(getProcessResourceAggregate(editor, initial.sequence - 1), /stale/i);
+    await assert.rejects(
+      getProcessResourceAggregate({ ...editor, startedAtFiletimeTicks: "133485408000000002" }, initial.sequence),
+      /identity|lifetime/i,
+    );
   });
 });
 

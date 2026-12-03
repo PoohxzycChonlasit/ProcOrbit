@@ -176,24 +176,34 @@ terminated unless the scan is complete. The frozen Python reference and
 identity, unknown-value, partial-scan, stale-time, and sequence behavior; they
 do not establish the Rust-specific counter-window or private-memory semantics.
 
-The desktop fixture exposes `get_process_snapshot` and
-`refresh_process_snapshot`, registered in both the Tauri handler and generated
-app-command manifest. The former passively returns the last accepted fixture
-snapshot; it does not consume an observation. The latter consumes exactly one
-scripted observation after an explicit user request. A source failure returns
-an error and leaves the last accepted snapshot, sequence, and CPU baselines
-unchanged. Exhausted fixture data remains an error rather than replaying old
-observations. Neither command invokes the Windows source, and the fixture has
-no timer or background polling. Its capability names only the `main` window
-and these two commands; both commands also check the window label. Snapshot
-IPC carries exact FILETIME creation ticks as a decimal string for
-JavaScript-safe identity transport, separate display time, row observation
-state, and distinct RSS, private-commit, and private-working-set metrics with
-their own values, statuses, and timestamps. Unsupported private working set
-remains unavailable. The fixture app has no shell, filesystem, remote-content,
-or process-mutation plugin. Its local assets use a restrictive content security
-policy. Tauri documents that registered commands otherwise apply across
-windows and provides `AppManifest::commands` and capabilities for explicit restriction
+The desktop fixture exposes `get_process_snapshot`, `refresh_process_snapshot`,
+and `get_process_resource_aggregate`, registered in both the Tauri handler and
+generated app-command manifest. The first passively returns the last accepted
+fixture snapshot; it does not consume an observation. The second consumes
+exactly one scripted observation after an explicit user request. A source
+failure returns an error and leaves the last accepted snapshot, sequence, and
+CPU baselines unchanged. Exhausted fixture data remains an error rather than
+replaying old observations. The resource aggregate command is a read-only query
+scoped to one currently observed, verified process lifetime and the exact
+snapshot sequence shown by the UI; stale sequences and identity mismatches are
+rejected. It uses `ProcessRelationships` to summarize only exact observed
+subtree members. CPU buckets remain separate by monotonic sampling window and
+normalization basis. Private Commit and Private Working Set are returned as
+coverage-aware known subtotals with unknown counts and measurement-time ranges;
+RSS is never summed. The aggregate query does not refresh the source. None of
+the three commands invokes the Windows source, and the fixture has no timer or
+background polling. Its capability names only the `main` window and these
+three commands; every command checks the window label. Snapshot IPC carries
+exact FILETIME creation ticks as a decimal string for JavaScript-safe identity
+transport, separate display time, row observation state, and distinct RSS,
+private-commit, and private-working-set metrics with their own values, statuses,
+and timestamps. Aggregate monotonic-window and byte totals also cross IPC as
+decimal strings so JavaScript does not round them. Unsupported private working
+set remains unavailable. The fixture app has no shell, filesystem,
+remote-content, or process-mutation plugin. Its local assets use a restrictive
+content security policy. Tauri documents that registered commands otherwise
+apply across windows and provides `AppManifest::commands` and capabilities for
+explicit restriction
 ([capabilities and command permissions](https://v2.tauri.app/security/capabilities/),
 [frontend commands](https://v2.tauri.app/develop/calling-rust/),
 [content security policy](https://v2.tauri.app/security/csp/)).

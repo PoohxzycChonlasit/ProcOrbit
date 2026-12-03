@@ -3,20 +3,38 @@ import * as React from "react";
 import { Button } from "../../components/ui/button";
 import { CloseIcon } from "../../components/ui/icons";
 import { Measurement } from "../../components/ui/measurement";
-import { hasVerifiedLifetimeIdentity, observationText } from "../../lib/process-presentation";
 import {
+  hasVerifiedLifetimeIdentity,
+  observationText,
+  resourceAggregateRequestKey,
+  selectResourceAggregateState,
+} from "../../lib/process-presentation";
+import {
+  formatExactMemoryBytes,
+  formatMonotonicWindowDuration,
   formatCpuPercent,
   formatMemoryBytes,
+  getMetricTimestampState,
+  metricTimestampText,
   PRIVATE_COMMIT_LABEL,
   PRIVATE_WORKING_SET_LABEL,
   RSS_MEMORY_LABEL,
+  cpuAggregateBucketKey,
 } from "../../lib/metric-presentation";
-import type { ProcessDto, ProcessIdentityReferenceDto } from "../../lib/tauri/process-snapshot";
+import {
+  getProcessResourceAggregate,
+} from "../../lib/tauri/process-snapshot";
+import type {
+  ProcessDto,
+  ProcessIdentityReferenceDto,
+  ProcessResourceAggregateDto,
+} from "../../lib/tauri/process-snapshot";
 
 export interface ProcessInspectorProps {
   readonly process: ProcessDto | null;
   readonly processes: readonly ProcessDto[];
   readonly snapshotAtUnixMs: number;
+  readonly snapshotSequence: number;
   readonly compact: boolean;
   readonly closeButtonRef: React.RefObject<HTMLButtonElement | null>;
   readonly panelRef: React.RefObject<HTMLElement | null>;
@@ -107,15 +125,261 @@ function displayStartTime(value: number | null): string | null {
   }).format(new Date(value));
 }
 
+type ResourceAggregateState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly aggregate: ProcessResourceAggregateDto }
+  | { readonly kind: "unavailable"; readonly message: string }
+  | { readonly kind: "error" };
+
+interface ResourceAggregateResult {
+  readonly requestKey: string | null;
+  readonly state: ResourceAggregateState;
+}
+
+function initialResourceAggregateState(process: ProcessDto | null): ResourceAggregateState {
+  if (process === null) return { kind: "idle" };
+  if (!process.observedInSnapshot) {
+    return {
+      kind: "unavailable",
+      message: "A retained process row is not included in a current subtree summary.",
+    };
+  }
+  if (!hasVerifiedLifetimeIdentity(process)) {
+    return {
+      kind: "unavailable",
+      message: "A subtree summary requires verified process lifetime identity.",
+    };
+  }
+  return { kind: "loading" };
+}
+
+function coverageText(
+  measured: number,
+  members: number,
+  scanComplete: boolean,
+  membershipComplete: boolean,
+  unresolvedRelationshipCount?: number,
+): string {
+  if (scanComplete && membershipComplete && measured === members) {
+    return `Complete coverage · ${measured} of ${members} members measured`;
+  }
+  const reasons = [`${measured} of ${members} members measured`];
+  if (!scanComplete) reasons.push("partial process scan");
+  if (!membershipComplete) {
+    reasons.push(unresolvedRelationshipCount && unresolvedRelationshipCount > 0
+      ? `${unresolvedRelationshipCount} unresolved relationships in snapshot`
+      : "subtree membership incomplete");
+  }
+  return `Partial coverage · ${reasons.join(" · ")}`;
+}
+
+function unknownCountText(counts: readonly { readonly status: string; readonly count: number }[]): string | null {
+  if (counts.length === 0) return null;
+  return counts.map(({ status, count }) => `${status}: ${count}`).join(" · ");
+}
+
+function sampleRangeText(snapshotAtUnixMs: number, oldest: number | null, newest: number | null): string {
+  if (oldest === null && newest === null) return "Sample timestamps unavailable";
+  const oldestText = metricTimestampText(getMetricTimestampState(snapshotAtUnixMs, oldest));
+  const newestText = metricTimestampText(getMetricTimestampState(snapshotAtUnixMs, newest));
+  return oldest === newest
+    ? `Sample time · ${newestText.toLowerCase()}`
+    : `Sample range · ${oldestText.toLowerCase()} to ${newestText.toLowerCase()}`;
+}
+
+function ResourceAggregateSummary({
+  state,
+  snapshotAtUnixMs,
+}: {
+  readonly state: ResourceAggregateState;
+  readonly snapshotAtUnixMs: number;
+}) {
+  return (
+    <section className="inspector-section resource-aggregate-section" aria-labelledby="subtree-resources-heading">
+      <h3 id="subtree-resources-heading" className="inspector-section-title">Process subtree resources</h3>
+      <p className="resource-aggregate-note">
+        This process and exact observed descendants. Tentative parent links are excluded.
+      </p>
+      {state.kind === "loading" && <p className="resource-aggregate-state" role="status">Loading resource summary…</p>}
+      {state.kind === "unavailable" && <p className="resource-aggregate-state" role="status">{state.message}</p>}
+      {state.kind === "error" && (
+        <p className="resource-aggregate-state" role="status">
+          Summary unavailable for this snapshot. Refresh the snapshot and try again.
+        </p>
+      )}
+      {state.kind === "ready" && (
+        <>
+          <div className="resource-aggregate-metric" data-resource="cpu">
+            <span className="resource-aggregate-label">Host-normalized CPU</span>
+            {state.aggregate.cpu.buckets.length > 1 && (
+              <p className="resource-aggregate-note">Different sampling windows are shown separately and are not added.</p>
+            )}
+            {state.aggregate.cpu.buckets.length > 0 ? (
+              <ul className="resource-aggregate-buckets">
+                {state.aggregate.cpu.buckets.map((bucket, index) => {
+                  const duration = formatMonotonicWindowDuration(bucket.windowStartNs, bucket.windowEndNs);
+                  return (
+                    <li
+                      className="resource-aggregate-bucket"
+                      key={cpuAggregateBucketKey(bucket)}
+                    >
+                      <div className="resource-aggregate-value-row">
+                        <span>Window {index + 1}</span>
+                        <strong>
+                          {bucket.sumPercent === null
+                            ? bucket.overflowed ? "Unavailable · overflow" : "Unknown"
+                            : formatCpuPercent(bucket.sumPercent)}
+                        </strong>
+                      </div>
+                      <span className="resource-aggregate-meta">
+                        {bucket.measuredProcessCount} of {bucket.groupMemberCount} members · {duration ?? "Window unavailable"} · {bucket.logicalProcessorCount} logical CPUs
+                      </span>
+                      <span className="resource-aggregate-meta">
+                        {sampleRangeText(
+                          snapshotAtUnixMs,
+                          bucket.oldestWallSampledAtUnixMs,
+                          bucket.newestWallSampledAtUnixMs,
+                        )}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <strong className="resource-aggregate-value">Unknown</strong>
+            )}
+            <span className="resource-aggregate-meta">
+              {coverageText(
+                state.aggregate.cpu.measuredMemberCount,
+                state.aggregate.cpu.memberCount,
+                state.aggregate.cpu.scanComplete,
+                state.aggregate.cpu.membershipComplete,
+                state.aggregate.cpu.unresolvedRelationshipCount,
+              )}
+            </span>
+            {unknownCountText(state.aggregate.cpu.unknownCounts) && (
+              <span className="resource-aggregate-status">{unknownCountText(state.aggregate.cpu.unknownCounts)}</span>
+            )}
+          </div>
+
+          <div className="resource-aggregate-metric" data-resource="memory">
+            <span className="resource-aggregate-label">{PRIVATE_COMMIT_LABEL} known subtotal</span>
+            <strong className="resource-aggregate-value">
+              {state.aggregate.privateCommit.overflowed
+                ? "Unavailable · subtotal overflow"
+                : formatExactMemoryBytes(state.aggregate.privateCommit.knownSubtotalBytes) ?? "Unknown"}
+            </strong>
+            <span className="resource-aggregate-meta">
+              {coverageText(
+                state.aggregate.privateCommit.measuredMemberCount,
+                state.aggregate.privateCommit.observedMemberCount,
+                state.aggregate.privateCommit.scanComplete,
+                state.aggregate.privateCommit.membershipComplete,
+              )}
+            </span>
+            <span className="resource-aggregate-meta">
+              {sampleRangeText(
+                snapshotAtUnixMs,
+                state.aggregate.privateCommit.oldestSampledAtUnixMs,
+                state.aggregate.privateCommit.newestSampledAtUnixMs,
+              )}
+            </span>
+            {unknownCountText(state.aggregate.privateCommit.unknownCounts) && (
+              <span className="resource-aggregate-status">{unknownCountText(state.aggregate.privateCommit.unknownCounts)}</span>
+            )}
+          </div>
+
+          <div className="resource-aggregate-metric" data-resource="memory">
+            <span className="resource-aggregate-label">{PRIVATE_WORKING_SET_LABEL}</span>
+            <strong className="resource-aggregate-value">
+              {state.aggregate.privateWorkingSet.overflowed
+                ? "Unavailable · subtotal overflow"
+                : formatExactMemoryBytes(state.aggregate.privateWorkingSet.knownSubtotalBytes) ?? "Unknown"}
+            </strong>
+            <span className="resource-aggregate-meta">
+              {coverageText(
+                state.aggregate.privateWorkingSet.measuredMemberCount,
+                state.aggregate.privateWorkingSet.observedMemberCount,
+                state.aggregate.privateWorkingSet.scanComplete,
+                state.aggregate.privateWorkingSet.membershipComplete,
+              )}
+            </span>
+            <span className="resource-aggregate-meta">
+              {sampleRangeText(
+                snapshotAtUnixMs,
+                state.aggregate.privateWorkingSet.oldestSampledAtUnixMs,
+                state.aggregate.privateWorkingSet.newestSampledAtUnixMs,
+              )}
+            </span>
+            {unknownCountText(state.aggregate.privateWorkingSet.unknownCounts) && (
+              <span className="resource-aggregate-status">{unknownCountText(state.aggregate.privateWorkingSet.unknownCounts)}</span>
+            )}
+          </div>
+          <p className="resource-aggregate-note">
+            RSS remains per process; shared pages prevent treating its sum as unique physical memory.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function ProcessInspector({
   process,
   processes,
   snapshotAtUnixMs,
+  snapshotSequence,
   compact,
   closeButtonRef,
   panelRef,
   onClose,
 }: ProcessInspectorProps) {
+  const [resourceAggregateResult, setResourceAggregateResult] = React.useState<ResourceAggregateResult>({
+    requestKey: null,
+    state: { kind: "idle" },
+  });
+  const resourceRequest = React.useRef(0);
+  const requestedResourceKey = resourceAggregateRequestKey(process, snapshotSequence);
+  const resourceAggregateState = selectResourceAggregateState(
+    resourceAggregateResult.requestKey,
+    requestedResourceKey,
+    resourceAggregateResult.state,
+    initialResourceAggregateState(process),
+  );
+
+  React.useEffect(() => {
+    const request = ++resourceRequest.current;
+    const requestKey = resourceAggregateRequestKey(process, snapshotSequence);
+    if (process === null) {
+      setResourceAggregateResult({ requestKey, state: { kind: "idle" } });
+      return;
+    }
+    if (!process.observedInSnapshot) {
+      setResourceAggregateResult({ requestKey, state: initialResourceAggregateState(process) });
+      return;
+    }
+    if (!hasVerifiedLifetimeIdentity(process)) {
+      setResourceAggregateResult({ requestKey, state: initialResourceAggregateState(process) });
+      return;
+    }
+
+    setResourceAggregateResult({ requestKey, state: { kind: "loading" } });
+    void getProcessResourceAggregate(process, snapshotSequence).then((aggregate) => {
+      if (resourceRequest.current === request) {
+        setResourceAggregateResult({ requestKey, state: { kind: "ready", aggregate } });
+      }
+    }).catch(() => {
+      if (resourceRequest.current === request) {
+        setResourceAggregateResult({ requestKey, state: { kind: "error" } });
+      }
+    });
+
+    return () => {
+      if (resourceRequest.current === request) resourceRequest.current += 1;
+    };
+  }, [process, snapshotSequence]);
+
   if (process === null) {
     return (
       <aside className="inspector-panel inspector-empty" aria-label="Process inspector">
@@ -188,6 +452,11 @@ export function ProcessInspector({
           )}
         </dl>
       </section>
+
+      <ResourceAggregateSummary
+        state={resourceAggregateState}
+        snapshotAtUnixMs={snapshotAtUnixMs}
+      />
 
       <section className="inspector-section" aria-labelledby="measurements-heading">
         <h3 id="measurements-heading" className="inspector-section-title">Resource readings</h3>

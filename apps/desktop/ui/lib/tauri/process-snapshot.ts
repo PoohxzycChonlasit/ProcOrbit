@@ -65,9 +65,65 @@ export interface ProcessSnapshotDto {
   readonly processes: readonly ProcessDto[];
 }
 
+export interface MetricStatusCountDto {
+  readonly status: string;
+  readonly count: number;
+}
+
+export interface CpuSampleBucketDto {
+  readonly clockDomainId: string;
+  readonly windowStartNs: string;
+  readonly windowEndNs: string;
+  readonly logicalProcessorCount: number;
+  readonly measuredProcessCount: number;
+  readonly groupMemberCount: number;
+  readonly sumPercent: number | null;
+  readonly overflowed: boolean;
+  readonly oldestWallSampledAtUnixMs: number | null;
+  readonly newestWallSampledAtUnixMs: number | null;
+}
+
+export interface CpuAggregateDto {
+  readonly memberCount: number;
+  readonly measuredMemberCount: number;
+  readonly unknownCounts: readonly MetricStatusCountDto[];
+  readonly buckets: readonly CpuSampleBucketDto[];
+  readonly scanComplete: boolean;
+  readonly membershipComplete: boolean;
+  readonly coverageComplete: boolean;
+  readonly unresolvedRelationshipCount: number;
+}
+
+export interface PrivateMemoryAggregateDto {
+  readonly memberCount: number;
+  readonly observedMemberCount: number;
+  readonly measuredMemberCount: number;
+  readonly unknownCounts: readonly MetricStatusCountDto[];
+  /** Exact decimal bytes; kept as text to avoid JavaScript numeric precision loss. */
+  readonly knownSubtotalBytes: string | null;
+  readonly overflowed: boolean;
+  readonly oldestSampledAtUnixMs: number | null;
+  readonly newestSampledAtUnixMs: number | null;
+  readonly scanComplete: boolean;
+  readonly membershipComplete: boolean;
+  readonly coverageComplete: boolean;
+}
+
+export interface ProcessResourceAggregateDto {
+  readonly cpu: CpuAggregateDto;
+  readonly privateCommit: PrivateMemoryAggregateDto;
+  readonly privateWorkingSet: PrivateMemoryAggregateDto;
+}
+
+export interface ProcessResourceAggregateRequestDto {
+  readonly pid: number;
+  readonly startedAtFiletimeTicks: string;
+  readonly snapshotSequence: number;
+}
+
 interface TauriGlobal {
   readonly core?: {
-    invoke?: <T>(command: string) => Promise<T>;
+    invoke?: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   };
 }
 
@@ -84,6 +140,166 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function numberOrInvalid(value: unknown): number | null {
   if (value === null) return null;
   return typeof value === "number" ? value : Number.NaN;
+}
+
+function safeCount(value: unknown, message: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error(message);
+  return value as number;
+}
+
+const MAX_U64 = (1n << 64n) - 1n;
+
+function exactU64String(value: unknown, message: string): string {
+  if (typeof value !== "string" || !/^(0|[1-9]\d*)$/.test(value)) throw new Error(message);
+  const parsed = BigInt(value);
+  if (parsed > MAX_U64) throw new Error(message);
+  return value;
+}
+
+function parseMetricStatusCounts(value: unknown, message: string): readonly MetricStatusCountDto[] {
+  if (!Array.isArray(value)) throw new Error(message);
+  const counts = value.map((entry) => {
+    if (!isRecord(entry) || typeof entry.status !== "string" || entry.status.length === 0) {
+      throw new Error(message);
+    }
+    const count = safeCount(entry.count, message);
+    if (count === 0) throw new Error(message);
+    return { status: entry.status, count };
+  });
+  if (new Set(counts.map((entry) => entry.status)).size !== counts.length) throw new Error(message);
+  return counts;
+}
+
+function parseCoverageFields(value: Record<string, unknown>, message: string): {
+  readonly scanComplete: boolean;
+  readonly membershipComplete: boolean;
+  readonly coverageComplete: boolean;
+} {
+  if (typeof value.scanComplete !== "boolean"
+      || typeof value.membershipComplete !== "boolean"
+      || typeof value.coverageComplete !== "boolean") {
+    throw new Error(message);
+  }
+  return {
+    scanComplete: value.scanComplete,
+    membershipComplete: value.membershipComplete,
+    coverageComplete: value.coverageComplete,
+  };
+}
+
+function parseCpuBucket(value: unknown): CpuSampleBucketDto {
+  const message = "Rust returned an invalid CPU aggregate bucket.";
+  if (!isRecord(value)) throw new Error(message);
+  const clockDomainId = exactU64String(value.clockDomainId, message);
+  const windowStartNs = exactU64String(value.windowStartNs, message);
+  const windowEndNs = exactU64String(value.windowEndNs, message);
+  if (BigInt(windowEndNs) <= BigInt(windowStartNs)) throw new Error(message);
+  const logicalProcessorCount = safeCount(value.logicalProcessorCount, message);
+  if (logicalProcessorCount === 0) throw new Error(message);
+  const measuredProcessCount = safeCount(value.measuredProcessCount, message);
+  const groupMemberCount = safeCount(value.groupMemberCount, message);
+  if (measuredProcessCount === 0 || groupMemberCount === 0 || measuredProcessCount > groupMemberCount) {
+    throw new Error(message);
+  }
+  if (typeof value.overflowed !== "boolean") throw new Error(message);
+  let sumPercent: number | null;
+  if (value.sumPercent === null) sumPercent = null;
+  else if (typeof value.sumPercent === "number" && Number.isFinite(value.sumPercent) && value.sumPercent >= 0) {
+    sumPercent = value.sumPercent;
+  } else throw new Error(message);
+  if (value.overflowed ? sumPercent !== null : sumPercent === null) throw new Error(message);
+
+  return {
+    clockDomainId,
+    windowStartNs,
+    windowEndNs,
+    logicalProcessorCount,
+    measuredProcessCount,
+    groupMemberCount,
+    sumPercent,
+    overflowed: value.overflowed,
+    oldestWallSampledAtUnixMs: numberOrInvalid(value.oldestWallSampledAtUnixMs),
+    newestWallSampledAtUnixMs: numberOrInvalid(value.newestWallSampledAtUnixMs),
+  };
+}
+
+function parseCpuAggregate(value: unknown): CpuAggregateDto {
+  const message = "Rust returned an invalid CPU aggregate.";
+  if (!isRecord(value) || !Array.isArray(value.buckets)) throw new Error(message);
+  const memberCount = safeCount(value.memberCount, message);
+  if (memberCount === 0) throw new Error(message);
+  const measuredMemberCount = safeCount(value.measuredMemberCount, message);
+  if (measuredMemberCount > memberCount) throw new Error(message);
+  const unknownCounts = parseMetricStatusCounts(value.unknownCounts, message);
+  if (unknownCounts.reduce((sum, entry) => sum + entry.count, measuredMemberCount) !== memberCount) {
+    throw new Error(message);
+  }
+  const buckets = value.buckets.map(parseCpuBucket);
+  if (buckets.some((bucket) => bucket.groupMemberCount !== memberCount)
+      || buckets.reduce((sum, bucket) => sum + bucket.measuredProcessCount, 0) !== measuredMemberCount) {
+    throw new Error(message);
+  }
+  const coverage = parseCoverageFields(value, message);
+  const coverageComplete = coverage.scanComplete
+    && coverage.membershipComplete
+    && measuredMemberCount === memberCount;
+  if (coverage.coverageComplete !== coverageComplete) throw new Error(message);
+  return {
+    memberCount,
+    measuredMemberCount,
+    unknownCounts,
+    buckets,
+    ...coverage,
+    unresolvedRelationshipCount: safeCount(value.unresolvedRelationshipCount, message),
+  };
+}
+
+function parsePrivateMemoryAggregate(value: unknown): PrivateMemoryAggregateDto {
+  const message = "Rust returned an invalid private-memory aggregate.";
+  if (!isRecord(value)) throw new Error(message);
+  const memberCount = safeCount(value.memberCount, message);
+  if (memberCount === 0) throw new Error(message);
+  const observedMemberCount = safeCount(value.observedMemberCount, message);
+  const measuredMemberCount = safeCount(value.measuredMemberCount, message);
+  if (observedMemberCount !== memberCount || measuredMemberCount > observedMemberCount) {
+    throw new Error(message);
+  }
+  const unknownCounts = parseMetricStatusCounts(value.unknownCounts, message);
+  if (unknownCounts.reduce((sum, entry) => sum + entry.count, measuredMemberCount) !== observedMemberCount) {
+    throw new Error(message);
+  }
+  const knownSubtotalBytes = value.knownSubtotalBytes === null
+    ? null
+    : exactU64String(value.knownSubtotalBytes, message);
+  if (typeof value.overflowed !== "boolean") throw new Error(message);
+  if (value.overflowed ? knownSubtotalBytes !== null : (measuredMemberCount === 0) !== (knownSubtotalBytes === null)) {
+    throw new Error(message);
+  }
+  const coverage = parseCoverageFields(value, message);
+  const coverageComplete = coverage.scanComplete
+    && coverage.membershipComplete
+    && measuredMemberCount === observedMemberCount;
+  if (coverage.coverageComplete !== coverageComplete) throw new Error(message);
+  return {
+    memberCount,
+    observedMemberCount,
+    measuredMemberCount,
+    unknownCounts,
+    knownSubtotalBytes,
+    overflowed: value.overflowed,
+    oldestSampledAtUnixMs: numberOrInvalid(value.oldestSampledAtUnixMs),
+    newestSampledAtUnixMs: numberOrInvalid(value.newestSampledAtUnixMs),
+    ...coverage,
+  };
+}
+
+export function parseProcessResourceAggregate(value: unknown): ProcessResourceAggregateDto {
+  if (!isRecord(value)) throw new Error("Rust returned an invalid process resource aggregate.");
+  return {
+    cpu: parseCpuAggregate(value.cpu),
+    privateCommit: parsePrivateMemoryAggregate(value.privateCommit),
+    privateWorkingSet: parsePrivateMemoryAggregate(value.privateWorkingSet),
+  };
 }
 
 function parseSnapshotSequence(value: unknown): number {
@@ -272,4 +488,38 @@ export function getProcessSnapshot(): Promise<ProcessSnapshotDto> {
 
 export function refreshProcessSnapshot(): Promise<ProcessSnapshotDto> {
   return invokeProcessSnapshot("refresh_process_snapshot");
+}
+
+export async function getProcessResourceAggregate(
+  process: Pick<ProcessDto, "pid" | "startedAtFiletimeTicks" | "identityVerified" | "observedInSnapshot">,
+  snapshotSequence: number,
+): Promise<ProcessResourceAggregateDto> {
+  if (!process.observedInSnapshot) {
+    throw new Error("A resource aggregate requires a process observed in the current snapshot.");
+  }
+  const startedAtFiletimeTicks = verifiedFiletimeTicks(
+    process.identityVerified,
+    process.startedAtFiletimeTicks,
+  );
+  if (startedAtFiletimeTicks === null) {
+    throw new Error("A resource aggregate requires verified process lifetime identity.");
+  }
+  if (!Number.isSafeInteger(snapshotSequence) || snapshotSequence < 1) {
+    throw new Error("A resource aggregate requires a valid snapshot sequence.");
+  }
+  if (typeof window === "undefined") {
+    throw new Error("A process resource aggregate is available only in the desktop fixture.");
+  }
+
+  const command = "get_process_resource_aggregate" as const;
+  const args = { pid: process.pid, startedAtFiletimeTicks, snapshotSequence };
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (typeof invoke === "function") {
+    return parseProcessResourceAggregate(await invoke(command, args));
+  }
+  if (isSyntheticBrowserPreviewActive()) {
+    const { invokeBrowserPreview } = await import("./browser-preview-fixture.ts");
+    return parseProcessResourceAggregate(await invokeBrowserPreview(command, args));
+  }
+  throw new Error("Tauri IPC is unavailable. Open the controlled desktop fixture.");
 }
