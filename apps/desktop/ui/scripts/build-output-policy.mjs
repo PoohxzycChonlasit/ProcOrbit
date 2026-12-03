@@ -174,9 +174,25 @@ if (invokedPath === fileURLToPath(import.meta.url)) {
       ? "isolated"
       : argument === "--tauri"
         ? "tauri"
+        : argument === "--tauri-isolated"
+          ? "tauri-isolated"
         : undefined;
   if (mode === undefined) throw new Error(`Unknown build guard argument: ${argument}`);
-  if (run) {
+  if (mode === "tauri-isolated") {
+    const { inspectTauriBuildPlan, runTauriIsolatedBuild } = await import("./tauri-isolated-build.mjs");
+    const workspaceRoot = resolve(projectRoot, "../../..");
+    if (run) {
+      await runTauriIsolatedBuild({ workspaceRoot, environment: process.env });
+    } else {
+      const plan = inspectTauriBuildPlan({ workspaceRoot, environment: process.env });
+      process.stdout.write(`Using existing isolated frontend export: ${plan.frontendExport}\n`);
+      process.stdout.write(`Next Build ID: ${plan.expectedBuildId}\n`);
+      process.stdout.write(`Frontend manifest SHA-256: ${plan.frontendManifest.sha256}\n`);
+      process.stdout.write(`Source candidate fingerprint SHA-256: ${plan.sourceManifest.sha256}\n`);
+      process.stdout.write(`Fresh Tauri build destination: ${plan.buildRoot}\n`);
+      process.stdout.write("No output directories were created or replaced.\n");
+    }
+  } else if (run) {
     if (mode === "tauri") throw new Error("Tauri preflight cannot run with --run.");
     runBuild(mode);
   } else {
