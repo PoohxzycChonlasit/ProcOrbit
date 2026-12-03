@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use procorbit_core::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, PrivateMemoryKind,
-    ProcessIdentity, ProcessRelationships, ProcessSnapshot,
+    ProcessIdentity, ProcessRelationships, ProcessSnapshot, WorkloadRole, WorkloadRoleAttribution,
+    WorkloadRoleUnknownReason,
 };
 use serde::Serialize;
 use tauri::{State, WebviewWindow};
@@ -29,6 +30,7 @@ struct ProcessResponse {
     observed_in_snapshot: bool,
     name: Option<String>,
     application_attribution: ApplicationAttributionResponse,
+    workload_role_attribution: WorkloadRoleAttributionResponse,
     cpu: MetricResponse<f64>,
     memory_rss: MetricResponse<u64>,
     memory_private_commit: MetricResponse<u64>,
@@ -110,6 +112,63 @@ fn application_attribution_response(
                 }
             },
         },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum WorkloadRoleAttributionResponse {
+    Attributed {
+        role: &'static str,
+        #[serde(rename = "evidenceSource")]
+        evidence_source: &'static str,
+    },
+    Conflicting {
+        candidates: Vec<&'static str>,
+    },
+    Unknown {
+        reason: &'static str,
+    },
+    Stale {
+        reason: &'static str,
+    },
+}
+
+fn workload_role_attribution_response(
+    attribution: &WorkloadRoleAttribution,
+    observed_in_snapshot: bool,
+) -> WorkloadRoleAttributionResponse {
+    if !observed_in_snapshot {
+        return WorkloadRoleAttributionResponse::Stale {
+            reason: "rowNotObserved",
+        };
+    }
+    match attribution {
+        WorkloadRoleAttribution::Attributed(role) => WorkloadRoleAttributionResponse::Attributed {
+            role: workload_role_name(*role),
+            evidence_source: "syntheticFixture",
+        },
+        WorkloadRoleAttribution::Conflicting(candidates) => {
+            WorkloadRoleAttributionResponse::Conflicting {
+                candidates: candidates.iter().copied().map(workload_role_name).collect(),
+            }
+        }
+        WorkloadRoleAttribution::Unknown(reason) => WorkloadRoleAttributionResponse::Unknown {
+            reason: match reason {
+                WorkloadRoleUnknownReason::MissingEvidence => "missingEvidence",
+                WorkloadRoleUnknownReason::StaleEvidence => "staleEvidence",
+                WorkloadRoleUnknownReason::UnverifiedProcessIdentity => "identityUnverified",
+            },
+        },
+    }
+}
+
+fn workload_role_name(role: WorkloadRole) -> &'static str {
+    match role {
+        WorkloadRole::Editor => "editor",
+        WorkloadRole::BuildTool => "buildTool",
+        WorkloadRole::CodingAgent => "codingAgent",
+        WorkloadRole::Worker => "worker",
     }
 }
 
@@ -516,6 +575,10 @@ impl ProcessResponse {
                 sample.application_attribution(),
                 observed_in_snapshot,
             ),
+            workload_role_attribution: workload_role_attribution_response(
+                sample.workload_role_attribution(),
+                observed_in_snapshot,
+            ),
             cpu: cpu_response(sample.cpu()),
             memory_rss: memory_response(sample.memory_rss()),
             memory_private_commit: memory_response(sample.memory_private_commit()),
@@ -615,12 +678,13 @@ mod tests {
     use super::{
         ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot,
         application_attribution_response, cpu_response, current_snapshot, refresh_snapshot,
-        resource_aggregate_for_snapshot,
+        resource_aggregate_for_snapshot, workload_role_attribution_response,
     };
     use crate::fixture::initialized_monitor;
     use procorbit_core::{
         ApplicationAttribution, ApplicationAttributionUnknownReason, Metric, MetricStatus,
-        ParentResolution, ProcessIdentity,
+        ParentResolution, ProcessIdentity, WorkloadRole, WorkloadRoleAttribution,
+        WorkloadRoleUnknownReason,
     };
 
     fn row_by_pid(rows: &[serde_json::Value], pid: u32) -> &serde_json::Value {
@@ -677,6 +741,10 @@ mod tests {
         let processes = payload["processes"].as_array().unwrap();
         let retained = processes
             .iter()
+            .find(|process| process["pid"] == 4_600)
+            .unwrap();
+        let worker = processes
+            .iter()
             .find(|process| process["pid"] == 4_300)
             .unwrap();
         let observed = processes
@@ -684,11 +752,15 @@ mod tests {
             .find(|process| process["pid"] == 4_200)
             .unwrap();
 
-        assert_eq!(retained["startedAtFiletimeTicks"], "133485408000000002");
+        assert_eq!(retained["startedAtFiletimeTicks"], "133485408000000005");
         assert_eq!(retained["startedAtUnixMs"], 1_704_067_200_000_u64);
         assert_eq!(retained["observedInSnapshot"], false);
         assert_eq!(
             retained["applicationAttribution"],
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
+        );
+        assert_eq!(
+            retained["workloadRoleAttribution"],
             serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
         );
         assert_eq!(retained["memoryRss"]["value"], 0);
@@ -734,8 +806,22 @@ mod tests {
             .unwrap()
             .parse::<u64>()
             .unwrap();
-        assert_eq!(restored_ticks, 133_485_408_000_000_002);
+        assert_eq!(restored_ticks, 133_485_408_000_000_005);
         assert!(restored_ticks > (1_u64 << 53));
+        assert_eq!(worker["observedInSnapshot"], true);
+        assert_eq!(
+            worker["workloadRoleAttribution"],
+            serde_json::json!({
+                "kind": "attributed",
+                "role": "worker",
+                "evidenceSource": "syntheticFixture"
+            })
+        );
+        assert_eq!(
+            worker["applicationAttribution"]["identity"]["id"],
+            observed["applicationAttribution"]["identity"]["id"],
+            "the Worker and Editor share application identity while role differs"
+        );
     }
 
     #[test]
@@ -744,7 +830,8 @@ mod tests {
         let initial = serde_json::to_value(current_snapshot(&monitor).unwrap()).unwrap();
         let initial_processes = initial["processes"].as_array().unwrap();
         let root = row_by_pid(initial_processes, 4_200);
-        let retained_child = row_by_pid(initial_processes, 4_300);
+        let worker = row_by_pid(initial_processes, 4_300);
+        let retained = row_by_pid(initial_processes, 4_600);
         let candidate = row_by_pid(initial_processes, 4_400);
         let orphan = row_by_pid(initial_processes, 4_500);
 
@@ -752,13 +839,28 @@ mod tests {
             root["relationship"],
             serde_json::json!({ "kind": "noParent" })
         );
-        assert_eq!(retained_child["observedInSnapshot"], false);
+        assert_eq!(worker["observedInSnapshot"], true);
         assert_eq!(
-            retained_child["applicationAttribution"],
+            worker["relationship"],
+            serde_json::json!({
+                "kind": "resolved",
+                "parent": {
+                    "pid": 4_200,
+                    "startedAtFiletimeTicks": "133485408000000001"
+                }
+            })
+        );
+        assert_eq!(retained["observedInSnapshot"], false);
+        assert_eq!(
+            retained["applicationAttribution"],
             serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
         );
         assert_eq!(
-            retained_child["relationship"],
+            retained["workloadRoleAttribution"],
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
+        );
+        assert_eq!(
+            retained["relationship"],
             serde_json::json!({
                 "kind": "notObserved",
                 "reason": "ChildNotObserved"
@@ -779,10 +881,34 @@ mod tests {
             candidate["applicationAttribution"]["evidenceSource"],
             "syntheticFixture"
         );
+        assert_eq!(
+            candidate["workloadRoleAttribution"],
+            serde_json::json!({
+                "kind": "attributed",
+                "role": "buildTool",
+                "evidenceSource": "syntheticFixture"
+            })
+        );
         assert_eq!(orphan["applicationAttribution"]["kind"], "unknown");
         assert_eq!(
             orphan["applicationAttribution"]["reason"],
             "missingEvidence"
+        );
+        assert_eq!(
+            orphan["workloadRoleAttribution"],
+            serde_json::json!({
+                "kind": "attributed",
+                "role": "codingAgent",
+                "evidenceSource": "syntheticFixture"
+            })
+        );
+        assert_eq!(
+            worker["workloadRoleAttribution"],
+            serde_json::json!({
+                "kind": "attributed",
+                "role": "worker",
+                "evidenceSource": "syntheticFixture"
+            })
         );
         assert_eq!(
             orphan["relationship"],
@@ -950,18 +1076,18 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(partial["cpu"]["memberCount"], 1);
+        assert_eq!(partial["cpu"]["memberCount"], 2);
         assert_eq!(partial["cpu"]["scanComplete"], false);
         assert_eq!(partial["cpu"]["coverageComplete"], false);
-        assert_eq!(partial["privateCommit"]["memberCount"], 1);
-        assert_eq!(partial["privateCommit"]["knownSubtotalBytes"], "91750400");
+        assert_eq!(partial["privateCommit"]["memberCount"], 2);
+        assert_eq!(partial["privateCommit"]["knownSubtotalBytes"], "92798976");
         assert_eq!(
             partial["privateWorkingSet"]["knownSubtotalBytes"],
             serde_json::Value::Null
         );
         assert_eq!(
             partial["privateWorkingSet"]["unknownCounts"],
-            serde_json::json!([{ "status": "Unavailable", "count": 1 }])
+            serde_json::json!([{ "status": "Unavailable", "count": 2 }])
         );
         assert!(
             resource_aggregate_for_snapshot(
@@ -970,8 +1096,8 @@ mod tests {
                 "133485408000000002",
                 partial_snapshot.sequence(),
             )
-            .is_err(),
-            "a retained child is not a current aggregate root"
+            .is_ok(),
+            "the currently observed child is an eligible aggregate root"
         );
 
         let complete_response = refresh_snapshot(&mut monitor).unwrap();
@@ -993,26 +1119,16 @@ mod tests {
         assert_eq!(cpu["memberCount"], 2);
         assert_eq!(cpu["measuredMemberCount"], 2);
         assert_eq!(cpu["scanComplete"], true);
-        assert_eq!(cpu["buckets"].as_array().unwrap().len(), 2);
+        assert_eq!(cpu["buckets"].as_array().unwrap().len(), 1);
         let buckets = cpu["buckets"].as_array().unwrap();
-        let child_bucket = buckets
-            .iter()
-            .find(|bucket| bucket["windowStartNs"] == "10000000000")
-            .unwrap();
-        assert_eq!(child_bucket["clockDomainId"], "1");
-        assert_eq!(child_bucket["windowEndNs"], "20000000000");
-        assert_eq!(child_bucket["logicalProcessorCount"], 2);
-        assert_eq!(child_bucket["measuredProcessCount"], 1);
-        assert_eq!(child_bucket["groupMemberCount"], 2);
-        assert_eq!(child_bucket["sumPercent"], 5.0);
-        let editor_bucket = buckets
-            .iter()
-            .find(|bucket| bucket["windowStartNs"] == "15000000000")
-            .unwrap();
-        assert_eq!(editor_bucket["windowEndNs"], "20000000000");
-        assert_eq!(editor_bucket["measuredProcessCount"], 1);
-        assert_eq!(editor_bucket["groupMemberCount"], 2);
-        assert_eq!(editor_bucket["sumPercent"], 17.5);
+        let shared_window = &buckets[0];
+        assert_eq!(shared_window["clockDomainId"], "1");
+        assert_eq!(shared_window["windowStartNs"], "15000000000");
+        assert_eq!(shared_window["windowEndNs"], "20000000000");
+        assert_eq!(shared_window["logicalProcessorCount"], 2);
+        assert_eq!(shared_window["measuredProcessCount"], 2);
+        assert_eq!(shared_window["groupMemberCount"], 2);
+        assert_eq!(shared_window["sumPercent"], 27.5);
 
         assert_eq!(complete["privateCommit"]["memberCount"], 2);
         assert_eq!(complete["privateCommit"]["measuredMemberCount"], 2);
@@ -1085,6 +1201,73 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response).expect("attribution serializes"),
             serde_json::json!({ "kind": "unknown", "reason": "identityUnverified" })
+        );
+    }
+
+    #[test]
+    fn ipc_preserves_synthetic_workload_role_variants_and_row_freshness() {
+        let roles = [
+            (WorkloadRole::Editor, "editor"),
+            (WorkloadRole::BuildTool, "buildTool"),
+            (WorkloadRole::CodingAgent, "codingAgent"),
+            (WorkloadRole::Worker, "worker"),
+        ];
+        for (role, expected) in roles {
+            let response = workload_role_attribution_response(
+                &WorkloadRoleAttribution::Attributed(role),
+                true,
+            );
+            assert_eq!(
+                serde_json::to_value(response).expect("role serializes"),
+                serde_json::json!({
+                    "kind": "attributed",
+                    "role": expected,
+                    "evidenceSource": "syntheticFixture"
+                }),
+            );
+        }
+
+        let conflict = workload_role_attribution_response(
+            &WorkloadRoleAttribution::Conflicting(vec![
+                WorkloadRole::CodingAgent,
+                WorkloadRole::Worker,
+            ]),
+            true,
+        );
+        assert_eq!(
+            serde_json::to_value(conflict).expect("conflict serializes"),
+            serde_json::json!({
+                "kind": "conflicting",
+                "candidates": ["codingAgent", "worker"]
+            }),
+        );
+
+        for (reason, expected) in [
+            (
+                WorkloadRoleUnknownReason::MissingEvidence,
+                "missingEvidence",
+            ),
+            (WorkloadRoleUnknownReason::StaleEvidence, "staleEvidence"),
+            (
+                WorkloadRoleUnknownReason::UnverifiedProcessIdentity,
+                "identityUnverified",
+            ),
+        ] {
+            let response =
+                workload_role_attribution_response(&WorkloadRoleAttribution::Unknown(reason), true);
+            assert_eq!(
+                serde_json::to_value(response).expect("unknown role serializes"),
+                serde_json::json!({ "kind": "unknown", "reason": expected }),
+            );
+        }
+
+        let retained = workload_role_attribution_response(
+            &WorkloadRoleAttribution::Attributed(WorkloadRole::Worker),
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(retained).expect("stale role serializes"),
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" }),
         );
     }
 

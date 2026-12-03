@@ -6,6 +6,7 @@ mod relationships;
 mod snapshot;
 mod source;
 mod state;
+mod workload_role;
 
 pub use application::{ProcessApplication, RefreshError};
 pub use application_identity::{
@@ -26,3 +27,6 @@ pub use snapshot::{
 };
 pub use source::ProcessSource;
 pub use state::{IdentityChangeReason, ProcessState, ProcessTransition};
+pub use workload_role::{
+    WorkloadRole, WorkloadRoleAttribution, WorkloadRoleEvidence, WorkloadRoleUnknownReason,
+};

@@ -64,6 +64,7 @@ const process = (overrides: Partial<ProcessDto> = {}): ProcessDto => ({
   observedInSnapshot: true,
   relationship: { kind: "noEvidence" },
   applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
+  workloadRoleAttribution: { kind: "unknown", reason: "missingEvidence" },
   name: "Fixture Editor",
   cpu: metric(17.5),
   memoryRss: metric(58_720_256),
@@ -415,7 +416,13 @@ test("IPC decoding rejects invalid or unsafe snapshot sequences", () => {
 });
 
 test("snapshot lifecycle keeps prior accepted data on reload failure and rejects stale responses", () => {
-  const previous = snapshot([process()], 1);
+  const previous = snapshot([process({
+    workloadRoleAttribution: {
+      kind: "attributed",
+      role: "editor",
+      evidenceSource: "syntheticFixture",
+    },
+  })], 1);
   const newer = snapshot([process({ pid: 4_300, name: "New fixture" })], 2);
   let state = reduceSnapshotLifecycle(initialSnapshotLifecycleState, { type: "started", requestId: 1 });
   state = reduceSnapshotLifecycle(state, { type: "succeeded", requestId: 1, snapshot: previous });
@@ -423,6 +430,14 @@ test("snapshot lifecycle keeps prior accepted data on reload failure and rejects
   const failedRefresh = reduceSnapshotLifecycle(state, { type: "failed", requestId: 2 });
 
   assert.equal(failedRefresh.snapshot, previous);
+  assert.deepEqual(
+    failedRefresh.snapshot?.processes[0]?.workloadRoleAttribution,
+    {
+      kind: "attributed",
+      role: "editor",
+      evidenceSource: "syntheticFixture",
+    },
+  );
   assert.equal(failedRefresh.status, "ready");
   assert.equal(failedRefresh.error, "refresh");
   assert.equal(reduceSnapshotLifecycle(failedRefresh, {
@@ -709,6 +724,7 @@ test("IPC decoding preserves FILETIME as a decimal string", () => {
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
       applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
+      workloadRoleAttribution: { kind: "unknown", reason: "missingEvidence" },
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
@@ -879,6 +895,27 @@ test("browser fixture follows the controlled Rust refresh, failure, and recovery
       kind: "resolved",
       parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
     });
+    const editor = complete.processes.find((row) => row.pid === 4_200);
+    const worker = complete.processes.find((row) => row.pid === 4_300);
+    const buildTool = complete.processes.find((row) => row.pid === 4_400);
+    const codingAgent = complete.processes.find((row) => row.pid === 4_500);
+    assert.equal(editor?.workloadRoleAttribution.kind, "attributed");
+    assert.equal(editor?.workloadRoleAttribution.kind === "attributed"
+      ? editor.workloadRoleAttribution.role : null, "editor");
+    assert.equal(worker?.workloadRoleAttribution.kind === "attributed"
+      ? worker.workloadRoleAttribution.role : null, "worker");
+    assert.equal(editor?.applicationAttribution.kind === "attributed"
+      ? editor.applicationAttribution.identity.id : null,
+    worker?.applicationAttribution.kind === "attributed"
+      ? worker.applicationAttribution.identity.id : null);
+    assert.equal(buildTool?.workloadRoleAttribution.kind === "attributed"
+      ? buildTool.workloadRoleAttribution.role : null, "buildTool");
+    assert.equal(codingAgent?.workloadRoleAttribution.kind === "attributed"
+      ? codingAgent.workloadRoleAttribution.role : null, "codingAgent");
+    assert.deepEqual(codingAgent?.applicationAttribution, {
+      kind: "unknown",
+      reason: "missingEvidence",
+    });
 
     const partial = await refreshProcessSnapshot();
     const retainedWorker = partial.processes.find((row) => row.pid === 4_300);
@@ -942,6 +979,7 @@ test("application attribution IPC preserves evidence states and rejects stale-st
     processes: [process({
       observedInSnapshot: false,
       applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
     })],
   });
   assert.deepEqual(retained.processes[0]?.applicationAttribution, {
@@ -983,6 +1021,108 @@ test("application attribution IPC preserves evidence states and rejects stale-st
       applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
     })],
   }), /verified process identity as unverified/i);
+});
+
+test("workload role IPC preserves synthetic evidence states and rejects invalid rows", () => {
+  const states = [
+    { kind: "attributed", role: "editor", evidenceSource: "syntheticFixture" },
+    { kind: "attributed", role: "buildTool", evidenceSource: "syntheticFixture" },
+    { kind: "attributed", role: "codingAgent", evidenceSource: "syntheticFixture" },
+    { kind: "attributed", role: "worker", evidenceSource: "syntheticFixture" },
+    { kind: "conflicting", candidates: ["codingAgent", "worker"] },
+    { kind: "unknown", reason: "missingEvidence" },
+    { kind: "unknown", reason: "staleEvidence" },
+  ] as const;
+
+  for (const workloadRoleAttribution of states) {
+    const wireProcess = {
+      ...process(),
+      workloadRoleAttribution,
+    } as unknown as ProcessDto;
+    const decoded = parseProcessSnapshot({
+      sequence: 1,
+      sampledAtUnixMs: 15_000,
+      complete: true,
+      processes: [wireProcess],
+    });
+    assert.deepEqual(
+      (decoded.processes[0] as unknown as Record<string, unknown>)?.workloadRoleAttribution,
+      workloadRoleAttribution,
+    );
+  }
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [Object.fromEntries(
+      Object.entries(process()).filter(([key]) => key !== "workloadRoleAttribution"),
+    )],
+  }), /invalid workload role attribution/i);
+
+  const unverified = process({
+    identityVerified: false,
+    startedAtFiletimeTicks: null,
+    applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
+    workloadRoleAttribution: { kind: "unknown", reason: "identityUnverified" },
+  });
+  const unverifiedSnapshot = parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [unverified],
+  });
+  assert.deepEqual(unverifiedSnapshot.processes[0]?.workloadRoleAttribution, {
+    kind: "unknown",
+    reason: "identityUnverified",
+  });
+
+  const retained = parseProcessSnapshot({
+    sequence: 2,
+    sampledAtUnixMs: 20_000,
+    complete: false,
+    processes: [{
+      ...process(),
+      observedInSnapshot: false,
+      applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
+    } as unknown as ProcessDto],
+  });
+  assert.deepEqual(
+    (retained.processes[0] as unknown as Record<string, unknown>)?.workloadRoleAttribution,
+    { kind: "stale", reason: "rowNotObserved" },
+  );
+
+  for (const invalid of [
+    { kind: "attributed", role: "editor", evidenceSource: "processName" },
+    { kind: "attributed", role: "unknownRole", evidenceSource: "syntheticFixture" },
+    { kind: "conflicting", candidates: ["worker"] },
+    { kind: "stale", reason: "rowNotObserved" },
+  ]) {
+    assert.throws(() => parseProcessSnapshot({
+      sequence: 1,
+      sampledAtUnixMs: 15_000,
+      complete: true,
+      processes: [{
+        ...process(),
+        workloadRoleAttribution: invalid,
+      }],
+    }), /workload role/i);
+  }
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [{
+      ...process({ identityVerified: false, startedAtFiletimeTicks: null }),
+      workloadRoleAttribution: {
+        kind: "attributed",
+        role: "worker",
+        evidenceSource: "syntheticFixture",
+      },
+    }],
+  }), /verified process lifetime/i);
 });
 
 test("IPC rejects application evidence without a verified process lifetime", () => {
@@ -1051,6 +1191,10 @@ test("FILETIME identity validation accepts only canonical in-range decimal strin
         kind: "unknown",
         reason: index === 0 ? "missingEvidence" : "identityUnverified",
       },
+      workloadRoleAttribution: {
+        kind: "unknown",
+        reason: index === 0 ? "missingEvidence" : "identityUnverified",
+      },
       name: "FILETIME boundary fixture",
       cpu: { value: 1, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 15_000, status: null },
@@ -1100,6 +1244,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         observedInSnapshot: true,
         relationship: { kind: "noEvidence" },
         applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
+        workloadRoleAttribution: { kind: "unknown", reason: "identityUnverified" },
         name: "Missing identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 1_024, sampledAtUnixMs: 14_500, status: null },
@@ -1114,6 +1259,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         observedInSnapshot: true,
         relationship: { kind: "noEvidence" },
         applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
+        workloadRoleAttribution: { kind: "unknown", reason: "identityUnverified" },
         name: "Invalid identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 2_048, sampledAtUnixMs: 14_500, status: null },

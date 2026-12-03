@@ -4,13 +4,14 @@ use procorbit_core::{
     ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
     MetricStatus, MonotonicTimestamp, ProcessApplication, ProcessIdentity, ProcessObservation,
-    ProcessScan, ProcessSource,
+    ProcessScan, ProcessSource, WorkloadRole, WorkloadRoleEvidence,
 };
 
 const EDITOR_FILETIME_START_TICKS: u64 = 133_485_408_000_000_001;
 const WORKER_FILETIME_START_TICKS: u64 = 133_485_408_000_000_002;
 const CANDIDATE_FILETIME_START_TICKS: u64 = 133_485_408_000_000_003;
 const ORPHAN_FILETIME_START_TICKS: u64 = 133_485_408_000_000_004;
+const RETAINED_FILETIME_START_TICKS: u64 = 133_485_408_000_000_005;
 
 pub(crate) struct FixtureProcessSource {
     outcomes: VecDeque<Result<ProcessScan, FixtureSourceError>>,
@@ -67,6 +68,13 @@ fn synthetic_application_evidence(
     )
 }
 
+fn synthetic_workload_role_evidence(
+    process_identity: ProcessIdentity,
+    role: WorkloadRole,
+) -> WorkloadRoleEvidence {
+    WorkloadRoleEvidence::synthetic_fixture(process_identity, role)
+}
+
 fn editor_observation(
     counter_ns: u64,
     monotonic_ns: u64,
@@ -85,6 +93,10 @@ fn editor_observation(
         "fixture.ide",
         "Fixture IDE",
         ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+    )])
+    .with_workload_role_evidence(vec![synthetic_workload_role_evidence(
+        editor_identity(),
+        WorkloadRole::Editor,
     )])
     .with_parent_pid(None)
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
@@ -111,6 +123,10 @@ fn worker_observation(
         "Fixture IDE",
         ApplicationIdentityEvidenceKind::ExplicitSynthetic,
     )])
+    .with_workload_role_evidence(vec![synthetic_workload_role_evidence(
+        identity,
+        WorkloadRole::Worker,
+    )])
     .with_parent_identity(Some(editor_identity()))
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
     .with_private_commit(memory(private_commit_bytes, sampled_at_unix_ms))
@@ -127,7 +143,7 @@ fn candidate_observation(
         ProcessIdentity::from_filetime_ticks(4_400, Some(CANDIDATE_FILETIME_START_TICKS));
     ProcessObservation::new(
         identity,
-        Some("Fixture Candidate".to_owned()),
+        Some("Fixture Build Tool".to_owned()),
         cpu(counter_ns, monotonic_ns, sampled_at_unix_ms),
         memory(rss_bytes, sampled_at_unix_ms),
     )
@@ -136,6 +152,10 @@ fn candidate_observation(
         "fixture.build",
         "Fixture Build Tool",
         ApplicationIdentityEvidenceKind::TentativeSynthetic,
+    )])
+    .with_workload_role_evidence(vec![synthetic_workload_role_evidence(
+        identity,
+        WorkloadRole::BuildTool,
     )])
     .with_parent_pid(Some(4_200))
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
@@ -151,13 +171,29 @@ fn orphan_observation(
 ) -> ProcessObservation {
     ProcessObservation::new(
         ProcessIdentity::from_filetime_ticks(4_500, Some(ORPHAN_FILETIME_START_TICKS)),
-        Some("Fixture Orphan".to_owned()),
+        Some("Fixture Coding Agent".to_owned()),
         cpu(counter_ns, monotonic_ns, sampled_at_unix_ms),
         memory(rss_bytes, sampled_at_unix_ms),
     )
+    .with_workload_role_evidence(vec![synthetic_workload_role_evidence(
+        ProcessIdentity::from_filetime_ticks(4_500, Some(ORPHAN_FILETIME_START_TICKS)),
+        WorkloadRole::CodingAgent,
+    )])
     .with_parent_pid(Some(4_999))
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
     .with_private_commit(memory(private_commit_bytes, sampled_at_unix_ms))
+}
+
+fn retained_observation(sampled_at_unix_ms: u64) -> ProcessObservation {
+    let identity = ProcessIdentity::from_filetime_ticks(4_600, Some(RETAINED_FILETIME_START_TICKS));
+    ProcessObservation::new(
+        identity,
+        Some("Fixture Retained".to_owned()),
+        cpu(0, 10_000_000_000, sampled_at_unix_ms),
+        memory(0, sampled_at_unix_ms),
+    )
+    .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
+    .with_private_commit(memory(0, sampled_at_unix_ms))
 }
 
 impl FixtureProcessSource {
@@ -176,6 +212,7 @@ impl FixtureProcessSource {
                 worker_observation(0, 10_000_000_000, 10_000, 0, 0),
                 candidate_observation(0, 10_000_000_000, 10_000, 2_097_152, 4_194_304),
                 orphan_observation(0, 10_000_000_000, 10_000, 1_048_576, 2_097_152),
+                retained_observation(10_000),
             ],
         )
         .expect("fixture PIDs are unique");
@@ -190,6 +227,7 @@ impl FixtureProcessSource {
                     Metric::unknown_at(MetricStatus::AccessDenied, 15_001),
                     memory(91_750_400, 15_000),
                 ),
+                worker_observation(1_000_000_000, 15_000_000_000, 15_000, 524_288, 1_048_576),
                 candidate_observation(1_750_000_000, 15_000_000_000, 15_000, 2_621_440, 5_242_880),
                 orphan_observation(1_750_000_000, 15_000_000_000, 15_000, 1_572_864, 3_145_728),
             ],
@@ -206,9 +244,10 @@ impl FixtureProcessSource {
                     memory(62_914_560, 20_000),
                     memory(100_663_296, 20_000),
                 ),
-                worker_observation(1_000_000_000, 20_000_000_000, 20_000, 1_048_576, 2_097_152),
+                worker_observation(2_000_000_000, 20_000_000_000, 20_000, 1_048_576, 2_097_152),
                 candidate_observation(3_500_000_000, 20_000_000_000, 20_000, 3_145_728, 6_291_456),
                 orphan_observation(3_500_000_000, 20_000_000_000, 20_000, 2_097_152, 4_194_304),
+                retained_observation(20_000),
             ],
         )
         .expect("fixture PIDs are unique");
@@ -238,6 +277,7 @@ impl FixtureProcessSource {
                 worker_observation(3_000_000_000, 30_000_000_000, 30_000, 2_097_152, 4_194_304),
                 candidate_observation(7_250_000_000, 30_000_000_000, 30_000, 4_194_304, 8_388_608),
                 orphan_observation(7_250_000_000, 30_000_000_000, 30_000, 3_145_728, 6_291_456),
+                retained_observation(30_000),
             ],
         )
         .expect("fixture PIDs are unique");
@@ -277,7 +317,7 @@ pub(crate) fn initialized_monitor() -> Result<FixtureMonitor, String> {
 #[cfg(test)]
 mod tests {
     use super::initialized_monitor;
-    use procorbit_core::{ParentResolution, ProcessRelationships, ProcessSnapshot};
+    use procorbit_core::{ParentResolution, ProcessRelationships, ProcessSnapshot, WorkloadRole};
 
     fn utilization(snapshot: &ProcessSnapshot, pid: u32) -> Option<f64> {
         snapshot
@@ -327,7 +367,7 @@ mod tests {
             ));
             assert!(matches!(
                 relationships.parent_of(worker),
-                Some(ParentResolution::ChildNotObserved)
+                Some(ParentResolution::Resolved(parent)) if *parent == root
             ));
             assert!(matches!(
                 relationships.parent_of(candidate),
@@ -339,8 +379,8 @@ mod tests {
             ));
             assert_eq!(
                 relationships.cpu_aggregate(root).unwrap().process_count(),
-                1,
-                "stale children and PID-only candidates are not exact descendants"
+                2,
+                "the observed exact child is included; PID-only candidates are not"
             );
         }
 
@@ -486,5 +526,55 @@ mod tests {
             .expect("last snapshot remains available");
         assert_eq!(after_exhaustion.sequence(), 5);
         assert_eq!(after_exhaustion.sampled_at_unix_ms(), 30_000);
+    }
+
+    #[test]
+    fn fixture_roles_are_explicit_and_independent_of_application_identity() {
+        let monitor = initialized_monitor().expect("initial fixture observations are valid");
+        let snapshot = monitor.state().snapshot().expect("initial snapshot exists");
+        let process = |pid| {
+            snapshot
+                .processes()
+                .iter()
+                .find(|process| process.identity().pid() == pid)
+                .expect("fixture row is present")
+        };
+
+        let editor = process(4_200);
+        let worker = process(4_300);
+        let build_tool = process(4_400);
+        let coding_agent = process(4_500);
+        assert_eq!(
+            editor.workload_role_attribution(),
+            &procorbit_core::WorkloadRoleAttribution::Attributed(WorkloadRole::Editor)
+        );
+        assert_eq!(
+            worker.workload_role_attribution(),
+            &procorbit_core::WorkloadRoleAttribution::Attributed(WorkloadRole::Worker)
+        );
+        assert_eq!(
+            editor.application_attribution(),
+            worker.application_attribution(),
+            "the Editor and Worker share one explicit application identity"
+        );
+        assert_eq!(
+            build_tool.workload_role_attribution(),
+            &procorbit_core::WorkloadRoleAttribution::Attributed(WorkloadRole::BuildTool)
+        );
+        assert_eq!(
+            coding_agent.workload_role_attribution(),
+            &procorbit_core::WorkloadRoleAttribution::Attributed(WorkloadRole::CodingAgent)
+        );
+        assert!(matches!(
+            coding_agent.application_attribution(),
+            procorbit_core::ApplicationAttribution::Unknown(
+                procorbit_core::ApplicationAttributionUnknownReason::MissingEvidence
+            )
+        ));
+        assert!(snapshot.was_observed(4_200));
+        assert!(snapshot.was_observed(4_300));
+        assert!(snapshot.was_observed(4_400));
+        assert!(snapshot.was_observed(4_500));
+        assert!(!snapshot.was_observed(4_600));
     }
 }

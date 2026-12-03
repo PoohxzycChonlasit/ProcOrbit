@@ -67,6 +67,21 @@ export type ApplicationAttributionDto =
     }
   | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
 
+export type WorkloadRoleDto = "editor" | "buildTool" | "codingAgent" | "worker";
+
+export type WorkloadRoleAttributionDto =
+  | {
+      readonly kind: "attributed";
+      readonly role: WorkloadRoleDto;
+      readonly evidenceSource: "syntheticFixture";
+    }
+  | { readonly kind: "conflicting"; readonly candidates: readonly WorkloadRoleDto[] }
+  | {
+      readonly kind: "unknown";
+      readonly reason: "missingEvidence" | "staleEvidence" | "identityUnverified";
+    }
+  | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
+
 export interface ProcessDto {
   readonly pid: number;
   readonly startedAtFiletimeTicks: string | null;
@@ -75,6 +90,7 @@ export interface ProcessDto {
   readonly observedInSnapshot: boolean;
   readonly relationship: ProcessRelationshipDto;
   readonly applicationAttribution: ApplicationAttributionDto;
+  readonly workloadRoleAttribution: WorkloadRoleAttributionDto;
   readonly name: string | null;
   readonly cpu: MetricDto<number>;
   readonly memoryRss: MetricDto<number>;
@@ -474,6 +490,46 @@ function parseApplicationAttribution(value: unknown): ApplicationAttributionDto 
   throw new Error("Snapshot contains an unknown application attribution state.");
 }
 
+const WORKLOAD_ROLES = ["editor", "buildTool", "codingAgent", "worker"] as const;
+
+function parseWorkloadRole(value: unknown): WorkloadRoleDto {
+  if (typeof value !== "string" || !WORKLOAD_ROLES.includes(value as WorkloadRoleDto)) {
+    throw new Error("Snapshot contains an unsupported workload role.");
+  }
+  return value as WorkloadRoleDto;
+}
+
+function parseWorkloadRoleAttribution(value: unknown): WorkloadRoleAttributionDto {
+  if (!isRecord(value) || typeof value.kind !== "string") {
+    throw new Error("Snapshot contains invalid workload role attribution.");
+  }
+  if (value.kind === "attributed") {
+    if (value.evidenceSource !== "syntheticFixture") {
+      throw new Error("Snapshot contains an unsupported workload role evidence source.");
+    }
+    return {
+      kind: "attributed",
+      role: parseWorkloadRole(value.role),
+      evidenceSource: "syntheticFixture",
+    };
+  }
+  if (value.kind === "conflicting" && Array.isArray(value.candidates)) {
+    const candidates = value.candidates.map(parseWorkloadRole);
+    if (candidates.length < 2 || new Set(candidates).size !== candidates.length) {
+      throw new Error("Snapshot contains invalid conflicting workload role evidence.");
+    }
+    return { kind: "conflicting", candidates };
+  }
+  if (value.kind === "unknown" && (value.reason === "missingEvidence"
+    || value.reason === "staleEvidence" || value.reason === "identityUnverified")) {
+    return { kind: "unknown", reason: value.reason };
+  }
+  if (value.kind === "stale" && value.reason === "rowNotObserved") {
+    return { kind: "stale", reason: "rowNotObserved" };
+  }
+  throw new Error("Snapshot contains an unknown workload role attribution state.");
+}
+
 function parseProcess(value: unknown): ProcessDto {
   if (!isRecord(value)) throw new Error("Snapshot contains an invalid process record.");
   if (!Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
@@ -486,8 +542,12 @@ function parseProcess(value: unknown): ProcessDto {
   const identityVerified = verifiedFiletimeTicks(value.identityVerified, ticks) !== null;
   const observedInSnapshot = value.observedInSnapshot === true;
   const applicationAttribution = parseApplicationAttribution(value.applicationAttribution);
+  const workloadRoleAttribution = parseWorkloadRoleAttribution(value.workloadRoleAttribution);
   if (observedInSnapshot === (applicationAttribution.kind === "stale")) {
     throw new Error("Snapshot application attribution does not match row observation state.");
+  }
+  if (observedInSnapshot === (workloadRoleAttribution.kind === "stale")) {
+    throw new Error("Snapshot workload role attribution does not match row observation state.");
   }
   if (!identityVerified && observedInSnapshot
     && (applicationAttribution.kind !== "unknown"
@@ -497,6 +557,15 @@ function parseProcess(value: unknown): ProcessDto {
   if (identityVerified && applicationAttribution.kind === "unknown"
     && applicationAttribution.reason === "identityUnverified") {
     throw new Error("Application attribution marks a verified process identity as unverified.");
+  }
+  if (!identityVerified && observedInSnapshot
+    && (workloadRoleAttribution.kind !== "unknown"
+      || workloadRoleAttribution.reason !== "identityUnverified")) {
+    throw new Error("Workload role attribution requires a verified process lifetime identity.");
+  }
+  if (identityVerified && workloadRoleAttribution.kind === "unknown"
+    && workloadRoleAttribution.reason === "identityUnverified") {
+    throw new Error("Workload role attribution marks a verified process identity as unverified.");
   }
   const parsedCpu = parseMetric(value.cpu, "cpu");
   const cpu = identityVerified || parsedCpu.value === null
@@ -515,6 +584,7 @@ function parseProcess(value: unknown): ProcessDto {
     observedInSnapshot,
     relationship: parseProcessRelationship(value.relationship),
     applicationAttribution,
+    workloadRoleAttribution,
     name: typeof value.name === "string" ? value.name : null,
     cpu,
     memoryRss: parseMetric(value.memoryRss, "memory"),

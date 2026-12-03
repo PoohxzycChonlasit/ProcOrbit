@@ -28,6 +28,7 @@ import type {
   ProcessDto,
   ProcessIdentityReferenceDto,
   ProcessResourceAggregateDto,
+  WorkloadRoleDto,
 } from "../../lib/tauri/process-snapshot";
 
 export interface ProcessInspectorProps {
@@ -144,6 +145,32 @@ function applicationAttributionSummary(process: ProcessDto): string {
       return "Unknown · no application identity evidence";
     case "stale":
       return "Stale · row was not observed in the current snapshot; attribution is withheld";
+  }
+}
+
+function workloadRoleAttributionSummary(process: ProcessDto): string {
+  const attribution = process.workloadRoleAttribution;
+  const roleNames: Record<WorkloadRoleDto, string> = {
+    editor: "Editor",
+    buildTool: "Build tool",
+    codingAgent: "Coding agent",
+    worker: "Worker",
+  };
+  switch (attribution.kind) {
+    case "attributed":
+      return `Synthetic fixture evidence · ${roleNames[attribution.role]}`;
+    case "conflicting":
+      return `Conflicting synthetic role evidence · ${attribution.candidates.map((role) => roleNames[role]).join(", ")}`;
+    case "unknown":
+      if (attribution.reason === "staleEvidence") {
+        return "Unknown · evidence belongs to a different process lifetime";
+      }
+      if (attribution.reason === "identityUnverified") {
+        return "Unknown · process lifetime identity is unverified";
+      }
+      return "Unknown · no workload role evidence";
+    case "stale":
+      return "Stale · row was not observed in the current snapshot; workload role is withheld";
   }
 }
 
@@ -462,6 +489,10 @@ export function ProcessInspector({
           <div className="detail-row">
             <dt>Application attribution</dt>
             <dd>{applicationAttributionSummary(process)}</dd>
+          </div>
+          <div className="detail-row">
+            <dt>Workload role</dt>
+            <dd>{workloadRoleAttributionSummary(process)}</dd>
           </div>
           <div className="detail-row">
             <dt>Parent relationship</dt>

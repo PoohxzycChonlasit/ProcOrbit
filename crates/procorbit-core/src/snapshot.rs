@@ -5,6 +5,9 @@ use std::fmt::{Display, Formatter};
 use crate::application_identity::{
     ApplicationAttribution, ApplicationIdentityEvidence, resolve_application_attribution,
 };
+use crate::workload_role::{
+    WorkloadRoleAttribution, WorkloadRoleEvidence, resolve_workload_role_attribution,
+};
 use crate::{CpuCounterSample, CpuMeasurement, MemoryBytes, Metric, ProcessIdentity};
 
 /// Raw source observation. CPU input is a cumulative counter; utilization is
@@ -14,6 +17,7 @@ pub struct ProcessObservation {
     identity: ProcessIdentity,
     name: Option<String>,
     application_identity_evidence: Vec<ApplicationIdentityEvidence>,
+    workload_role_evidence: Vec<WorkloadRoleEvidence>,
     parent_evidence: ParentEvidence,
     cpu_counter: Metric<CpuCounterSample>,
     memory_rss: Metric<MemoryBytes>,
@@ -32,6 +36,7 @@ impl ProcessObservation {
             identity,
             name,
             application_identity_evidence: Vec::new(),
+            workload_role_evidence: Vec::new(),
             parent_evidence: ParentEvidence::Unknown,
             cpu_counter,
             memory_rss,
@@ -47,6 +52,13 @@ impl ProcessObservation {
         evidence: Vec<ApplicationIdentityEvidence>,
     ) -> Self {
         self.application_identity_evidence = evidence;
+        self
+    }
+
+    /// Attach explicit workload-role evidence scoped to this exact process
+    /// lifetime. Role evidence is independent of application identity.
+    pub fn with_workload_role_evidence(mut self, evidence: Vec<WorkloadRoleEvidence>) -> Self {
+        self.workload_role_evidence = evidence;
         self
     }
 
@@ -124,6 +136,7 @@ pub struct ProcessSample {
     identity: ProcessIdentity,
     name: Option<String>,
     application_attribution: ApplicationAttribution,
+    workload_role_attribution: WorkloadRoleAttribution,
     parent_evidence: ParentEvidence,
     cpu: Metric<CpuMeasurement>,
     memory_rss: Metric<MemoryBytes>,
@@ -143,6 +156,10 @@ impl ProcessSample {
                 observation.identity,
                 &observation.application_identity_evidence,
             ),
+            workload_role_attribution: resolve_workload_role_attribution(
+                observation.identity,
+                &observation.workload_role_evidence,
+            ),
             parent_evidence: observation.parent_evidence,
             cpu,
             memory_rss: observation.memory_rss.clone(),
@@ -161,6 +178,10 @@ impl ProcessSample {
 
     pub const fn application_attribution(&self) -> &ApplicationAttribution {
         &self.application_attribution
+    }
+
+    pub const fn workload_role_attribution(&self) -> &WorkloadRoleAttribution {
+        &self.workload_role_attribution
     }
 
     pub const fn parent_pid(&self) -> Option<u32> {

@@ -181,6 +181,17 @@ application. The current source does not support workspace attribution or
 verified real-world application identity, and collects no command lines,
 environment variables, or retained full executable paths.
 
+Workload roles are a separate Rust-core fact and do not imply an application
+identity or workspace association. `WorkloadRoleEvidence` carries one
+synthetic role claim bound to an exact `ProcessIdentity`; the resolver
+attributes only verified lifetimes with current, unambiguous evidence. Missing
+and wrong-lifetime evidence, conflicting claims, unverified lifetimes, and
+retained rows remain unknown, conflicting, or stale across IPC. The Inspector
+labels attributed roles as synthetic fixture evidence. The fixture demonstrates
+an Editor and Worker sharing one application identity, a Build tool, and a
+Coding agent with no application attribution. It does not classify live
+processes, group by role, associate workspaces, or total resources by role.
+
 The application assigns increasing snapshot sequences and the state accepts
 only newer raw scans. Raw `ProcessObservation`/`ProcessScan` inputs are distinct
 from reconciled `ProcessSample`/`ProcessSnapshot` outputs; retained rows cannot
