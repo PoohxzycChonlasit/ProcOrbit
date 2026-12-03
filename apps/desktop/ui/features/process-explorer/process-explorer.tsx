@@ -16,6 +16,7 @@ import { processIdentityKey } from "../../lib/process-presentation";
 import {
   filterProcesses,
   maximumReadableMetric,
+  pruneCollapsedProcessKeys,
   resolveSelectedProcess,
   sortProcesses,
 } from "./process-view";
@@ -87,6 +88,7 @@ export function ProcessExplorer() {
       const nextToken = ++snapshotTokenRef.current;
       dispatch({ type: "succeeded", requestId, snapshot: nextSnapshot });
       setSnapshotToken(nextToken);
+      setCollapsedKeys((current) => pruneCollapsedProcessKeys(current, nextSnapshot.processes, nextToken));
 
       const currentKey = selectedKeyRef.current;
       if (currentKey) {

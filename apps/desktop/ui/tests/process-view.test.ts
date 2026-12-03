@@ -34,7 +34,9 @@ import {
   hasUnavailableReading,
   maximumReadableMetric,
   resolveSelectedProcess,
+  pruneCollapsedProcessKeys,
   sortProcesses,
+  flattenProcessHierarchy,
 } from "../features/process-explorer/process-view.ts";
 import {
   initialSnapshotLifecycleState,
@@ -195,6 +197,42 @@ test("hierarchy filtering preserves exact ancestors as context and stable siblin
   assert.deepEqual(allRowsTree[0]?.children.map((node) => node.process.pid), [4_250, 4_300]);
 });
 
+test("iterative hierarchy flattening preserves preorder and collapsed subtree semantics", () => {
+  const parent = process({ pid: 6_100, relationship: { kind: "noParent" } });
+  const firstChild = process({
+    pid: 6_200,
+    startedAtFiletimeTicks: "133485408000000002",
+    relationship: { kind: "resolved", parent: exactParent(6_100, "133485408000000001") },
+  });
+  const grandchild = process({
+    pid: 6_210,
+    startedAtFiletimeTicks: "133485408000000003",
+    relationship: { kind: "resolved", parent: exactParent(6_200, "133485408000000002") },
+  });
+  const secondChild = process({
+    pid: 6_300,
+    startedAtFiletimeTicks: "133485408000000004",
+    relationship: { kind: "resolved", parent: exactParent(6_100, "133485408000000001") },
+  });
+  const tree = buildProcessHierarchy(
+    [parent, secondChild, grandchild, firstChild],
+    [parent, secondChild, grandchild, firstChild],
+    1,
+    { field: "pid", direction: "asc" },
+  );
+
+  assert.deepEqual(
+    flattenProcessHierarchy(tree, new Set()).map((node) => node.process.pid),
+    [6_100, 6_200, 6_210, 6_300],
+  );
+  const firstChildKey = tree[0]?.children[0]?.key;
+  assert.ok(firstChildKey);
+  assert.deepEqual(
+    flattenProcessHierarchy(tree, new Set([firstChildKey])).map((node) => node.process.pid),
+    [6_100, 6_200, 6_300],
+  );
+});
+
 test("malformed or mismatched relationship references never create hierarchy edges", () => {
   const parent = process({ pid: 4_200, relationship: { kind: "noParent" } });
   const wrongLifetime = process({
@@ -216,6 +254,51 @@ test("malformed or mismatched relationship references never create hierarchy edg
   );
 
   assert.ok(tree.every((node) => node.children.length === 0));
+});
+
+test("cyclic exact relationship payloads remain detached instead of recursing", () => {
+  const first = process({
+    pid: 6_200,
+    startedAtFiletimeTicks: "100",
+    relationship: { kind: "resolved", parent: exactParent(6_201, "200") },
+  });
+  const second = process({
+    pid: 6_201,
+    startedAtFiletimeTicks: "200",
+    relationship: { kind: "resolved", parent: exactParent(6_200, "100") },
+  });
+
+  const tree = buildProcessHierarchy([first, second], [first, second], 1, { field: "pid", direction: "asc" });
+
+  assert.deepEqual(tree.map((node) => node.process.pid), [6_200, 6_201]);
+  assert.ok(tree.every((node) => node.children.length === 0));
+});
+
+test("a deep verified relationship chain expands without losing rows", () => {
+  const baseTicks = 133_485_408_000_000_001n;
+  const processes = Array.from({ length: 20_000 }, (_, index) => {
+    const pid = 10_000 + index;
+    const ticks = (baseTicks + BigInt(index) * 10_000n).toString();
+    const parent = index === 0
+      ? null
+      : exactParent(
+        pid - 1,
+        (baseTicks + BigInt(index - 1) * 10_000n).toString(),
+      );
+    return process({
+      pid,
+      startedAtFiletimeTicks: ticks,
+      name: `Chain Process ${index}`,
+      relationship: parent ? { kind: "resolved", parent } : { kind: "noParent" },
+    });
+  });
+
+  const tree = buildProcessHierarchy(processes, processes, 1, { field: "pid", direction: "asc" });
+  const rows = flattenProcessHierarchy(tree, new Set());
+
+  assert.equal(tree.length, 1);
+  assert.equal(rows.length, processes.length);
+  assert.equal(rows.at(-1)?.depth, processes.length - 1);
 });
 
 const snapshot = (processes: ProcessDto[], sequence = 2): ProcessSnapshotDto => ({
@@ -280,6 +363,38 @@ test("unverified selection does not cross unrelated replacements with a repeated
 
   assert.equal(resolveSelectedProcess(snapshot([original], 1), selectedKey, 1), original);
   assert.equal(resolveSelectedProcess(snapshot([replacement], 1), selectedKey, 2), null);
+});
+
+test("collapsed process keys retain only lifetimes present in the accepted snapshot", () => {
+  const priorLifetime = process({ pid: 8_001, startedAtFiletimeTicks: "100" });
+  const currentLifetime = process({ pid: 8_001, startedAtFiletimeTicks: "200" });
+  const vanishedProcess = process({ pid: 8_002, startedAtFiletimeTicks: "300" });
+  const priorUnverified = process({
+    pid: 8_003,
+    startedAtFiletimeTicks: null,
+    identityVerified: false,
+  });
+  const currentUnverified = process({
+    pid: 8_003,
+    startedAtFiletimeTicks: null,
+    identityVerified: false,
+  });
+  const currentProcesses = [currentLifetime, currentUnverified];
+  const currentKeys = currentProcesses.map((row) => processIdentityKey(row, 2));
+  const priorKeys = [
+    processIdentityKey(priorLifetime, 1),
+    processIdentityKey(vanishedProcess, 1),
+    processIdentityKey(priorUnverified, 1),
+  ];
+
+  const retained = pruneCollapsedProcessKeys(
+    new Set([...priorKeys, ...currentKeys]),
+    currentProcesses,
+    2,
+  );
+
+  assert.deepEqual([...retained].sort(), [...currentKeys].sort());
+  assert.ok(retained.size <= currentProcesses.length);
 });
 
 test("IPC decoding rejects invalid or unsafe snapshot sequences", () => {

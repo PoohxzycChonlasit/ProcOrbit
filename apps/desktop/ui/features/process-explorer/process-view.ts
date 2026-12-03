@@ -63,6 +63,15 @@ export function filterProcesses(
   });
 }
 
+export function pruneCollapsedProcessKeys(
+  collapsedKeys: ReadonlySet<string>,
+  currentProcesses: readonly ProcessDto[],
+  snapshotToken: number,
+): Set<string> {
+  const currentKeys = new Set(currentProcesses.map((process) => processIdentityKey(process, snapshotToken)));
+  return new Set([...collapsedKeys].filter((key) => currentKeys.has(key)));
+}
+
 export interface ProcessNameGroup {
   readonly label: string;
   readonly processes: readonly ProcessDto[];
@@ -78,6 +87,10 @@ export interface ProcessHierarchyNode {
   readonly relationshipState: RelationshipDisplayState;
   readonly parent: ProcessDto | null;
   readonly children: readonly ProcessHierarchyNode[];
+}
+
+interface MutableProcessHierarchyNode extends Omit<ProcessHierarchyNode, "children"> {
+  children: MutableProcessHierarchyNode[];
 }
 
 function exactIdentityKey(pid: number, ticks: string): string {
@@ -146,11 +159,13 @@ export function buildProcessHierarchy(
   // Rust rejects cycles; this second check prevents a malformed IPC payload
   // from becoming a cyclic view if that contract is ever violated.
   const cyclicKeys = new Set<string>();
+  const settledKeys = new Set<string>();
   for (const start of parentByKey.keys()) {
+    if (settledKeys.has(start)) continue;
     const path: string[] = [];
     const indexByKey = new Map<string, number>();
     let current: string | undefined = start;
-    while (current && parentByKey.has(current)) {
+    while (current && parentByKey.has(current) && !settledKeys.has(current)) {
       const prior = indexByKey.get(current);
       if (prior !== undefined) {
         for (const key of path.slice(prior)) cyclicKeys.add(key);
@@ -161,6 +176,7 @@ export function buildProcessHierarchy(
       const parent = parentByKey.get(current);
       current = parent ? processIdentityKey(parent, snapshotToken) : undefined;
     }
+    for (const key of path) settledKeys.add(key);
   }
   for (const key of cyclicKeys) parentByKey.delete(key);
 
@@ -169,11 +185,12 @@ export function buildProcessHierarchy(
   for (const key of matchingKeys) {
     let cursor = key;
     const visited = new Set<string>();
-    while (parentByKey.has(cursor) && !visited.has(cursor)) {
+    while (!visited.has(cursor)) {
       visited.add(cursor);
       const parent = parentByKey.get(cursor);
       if (!parent) break;
       cursor = processIdentityKey(parent, snapshotToken);
+      if (includedKeys.has(cursor)) break;
       includedKeys.add(cursor);
     }
   }
@@ -196,13 +213,9 @@ export function buildProcessHierarchy(
     sort,
   );
   const roots = ordered.filter((process) => !parentByKey.has(processIdentityKey(process, snapshotToken)));
-  const buildNode = (process: ProcessDto, depth: number, visited: Set<string>): ProcessHierarchyNode => {
+  const buildNode = (process: ProcessDto, depth: number): MutableProcessHierarchyNode => {
     const key = processIdentityKey(process, snapshotToken);
-    const nextVisited = new Set(visited).add(key);
     const parent = parentByKey.get(key) ?? null;
-    const children = sortProcesses(childrenByParent.get(key) ?? [], sort)
-      .filter((child) => !nextVisited.has(processIdentityKey(child, snapshotToken)))
-      .map((child) => buildNode(child, depth + 1, nextVisited));
     return {
       process,
       key,
@@ -210,11 +223,29 @@ export function buildProcessHierarchy(
       contextOnly: !matchingKeys.has(key),
       relationshipState: relationshipDisplayState(process, parent),
       parent,
-      children,
+      children: [],
     };
   };
 
-  return roots.map((root) => buildNode(root, 0, new Set()));
+  const rootNodes: MutableProcessHierarchyNode[] = roots.map((root) => buildNode(root, 0));
+  const visitedKeys = new Set(rootNodes.map((root) => root.key));
+  const pending = [...rootNodes].reverse();
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!node) continue;
+    const children = sortProcesses(childrenByParent.get(node.key) ?? [], sort);
+    for (const child of children) {
+      const key = processIdentityKey(child, snapshotToken);
+      if (visitedKeys.has(key)) continue;
+      visitedKeys.add(key);
+      node.children.push(buildNode(child, node.depth + 1));
+    }
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      const child = node.children[index];
+      if (child) pending.push(child);
+    }
+  }
+  return rootNodes;
 }
 
 export function flattenProcessHierarchy(
@@ -222,12 +253,17 @@ export function flattenProcessHierarchy(
   collapsedKeys: ReadonlySet<string>,
 ): ProcessHierarchyNode[] {
   const rows: ProcessHierarchyNode[] = [];
-  const visit = (node: ProcessHierarchyNode) => {
+  const pending = [...roots].reverse();
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!node) continue;
     rows.push(node);
-    if (collapsedKeys.has(node.key)) return;
-    for (const child of node.children) visit(child);
-  };
-  roots.forEach(visit);
+    if (collapsedKeys.has(node.key)) continue;
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      const child = node.children[index];
+      if (child) pending.push(child);
+    }
+  }
   return rows;
 }
 

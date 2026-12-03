@@ -544,8 +544,11 @@ impl BucketAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use super::{BucketAccumulator, cycle_members};
-    use crate::ProcessIdentity;
+    use super::{BucketAccumulator, ParentResolution, ProcessRelationships, cycle_members};
+    use crate::{
+        CpuCounterSample, MemoryBytes, Metric, MetricStatus, ProcessIdentity, ProcessObservation,
+        ProcessSample, ProcessSnapshot,
+    };
     use std::collections::{BTreeMap, BTreeSet};
 
     // Unit-only identity values are synthetic FILETIME ticks.
@@ -567,6 +570,54 @@ mod tests {
     }
 
     #[test]
+    fn deep_exact_parent_chain_resolves_all_observed_relationships() {
+        let count = 5_000_usize;
+        let base_ticks = 133_485_408_000_000_001_u64;
+        let mut observed_pids = BTreeSet::new();
+        let samples = (0..count)
+            .map(|index| {
+                let pid = 10_000 + index as u32;
+                let identity = ProcessIdentity::from_filetime_ticks(
+                    pid,
+                    Some(base_ticks + index as u64 * 10_000),
+                );
+                observed_pids.insert(pid);
+                let parent = (index > 0).then(|| {
+                    ProcessIdentity::from_filetime_ticks(
+                        pid - 1,
+                        Some(base_ticks + (index as u64 - 1) * 10_000),
+                    )
+                });
+                let observation = ProcessObservation::new(
+                    identity,
+                    Some(format!("Process {index}")),
+                    Metric::<CpuCounterSample>::unknown(MetricStatus::NotSampled),
+                    Metric::<MemoryBytes>::unknown(MetricStatus::NotSampled),
+                )
+                .with_parent_identity(parent);
+                ProcessSample::from_observation(
+                    &observation,
+                    Metric::unknown(MetricStatus::NotSampled),
+                )
+            })
+            .collect();
+        let snapshot = ProcessSnapshot::from_reconciled(1, 1, true, samples, observed_pids);
+        let relationships = ProcessRelationships::new(&snapshot);
+        let resolved = snapshot
+            .processes()
+            .iter()
+            .filter(|process| {
+                matches!(
+                    relationships.parent_of(process.identity()),
+                    Some(ParentResolution::Resolved(_))
+                )
+            })
+            .count();
+
+        assert_eq!(resolved, count - 1);
+    }
+
+    #[test]
     fn cpu_bucket_accumulator_reports_overflow() {
         let mut bucket = BucketAccumulator::default();
         bucket.add(f64::MAX, 1);
@@ -578,13 +629,20 @@ mod tests {
 
 fn cycle_members(edges: &BTreeMap<ProcessIdentity, ProcessIdentity>) -> BTreeSet<ProcessIdentity> {
     let mut cycle_members = BTreeSet::new();
+    let mut settled = BTreeSet::new();
     for start in edges.keys().copied() {
+        if settled.contains(&start) {
+            continue;
+        }
         let mut path = Vec::new();
         let mut positions = BTreeMap::new();
         let mut current = start;
         loop {
             if let Some(cycle_start) = positions.get(&current).copied() {
                 cycle_members.extend(path[cycle_start..].iter().copied());
+                break;
+            }
+            if settled.contains(&current) {
                 break;
             }
             positions.insert(current, path.len());
@@ -594,6 +652,7 @@ fn cycle_members(edges: &BTreeMap<ProcessIdentity, ProcessIdentity>) -> BTreeSet
             };
             current = parent;
         }
+        settled.extend(path);
     }
     cycle_members
 }
