@@ -225,13 +225,19 @@ export function ProcessTable({
   const applicationGrouping = groupByApplication
     ? groupProcessesByApplicationIdentity(processes)
     : null;
-  const hierarchyRoots = hierarchy
-    ? buildProcessHierarchy(snapshot.processes, processes, snapshotToken, sort)
-    : [];
+  const hierarchyRoots = React.useMemo(
+    () => hierarchy
+      ? buildProcessHierarchy(snapshot.processes, processes, snapshotToken, sort)
+      : [],
+    [hierarchy, snapshot.processes, processes, snapshotToken, sort],
+  );
   const hierarchyRows = hierarchy
     ? flattenProcessHierarchy(hierarchyRoots, forceExpand ? new Set() : collapsedKeys)
     : [];
-  const nodeByKey = indexProcessHierarchyNodes(hierarchyRoots);
+  const nodeByKey = React.useMemo(
+    () => indexProcessHierarchyNodes(hierarchyRoots),
+    [hierarchyRoots],
+  );
   const buttonRefs = React.useRef(new Map<string, HTMLButtonElement>());
   const pendingFocusKey = React.useRef<string | null>(null);
   React.useLayoutEffect(() => {
