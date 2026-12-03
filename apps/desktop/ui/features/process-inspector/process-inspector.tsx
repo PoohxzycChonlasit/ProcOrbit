@@ -125,6 +125,28 @@ function displayStartTime(value: number | null): string | null {
   }).format(new Date(value));
 }
 
+function applicationAttributionSummary(process: ProcessDto): string {
+  const attribution = process.applicationAttribution;
+  switch (attribution.kind) {
+    case "attributed":
+      return `Explicit synthetic attribution · ${attribution.identity.displayName} · ${attribution.identity.id}`;
+    case "tentative":
+      return `Tentative synthetic candidate · ${attribution.identity.displayName} · not grouped`;
+    case "conflicting":
+      return `Conflicting synthetic evidence · ${attribution.candidates.map((candidate) => candidate.displayName).join(", ")}`;
+    case "unknown":
+      if (attribution.reason === "staleEvidence") {
+        return "Unknown · evidence belongs to a different process lifetime";
+      }
+      if (attribution.reason === "identityUnverified") {
+        return "Unknown · process lifetime identity is unverified";
+      }
+      return "Unknown · no application identity evidence";
+    case "stale":
+      return "Stale · row was not observed in the current snapshot; attribution is withheld";
+  }
+}
+
 type ResourceAggregateState =
   | { readonly kind: "idle" }
   | { readonly kind: "loading" }
@@ -436,6 +458,10 @@ export function ProcessInspector({
           <div className="detail-row">
             <dt>Observation</dt>
             <dd>{observationText(process.observedInSnapshot)}</dd>
+          </div>
+          <div className="detail-row">
+            <dt>Application attribution</dt>
+            <dd>{applicationAttributionSummary(process)}</dd>
           </div>
           <div className="detail-row">
             <dt>Parent relationship</dt>

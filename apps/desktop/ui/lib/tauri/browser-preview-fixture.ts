@@ -145,6 +145,19 @@ function twoMemberEditorAggregate(
   };
 }
 
+const fixtureIdeAttribution = {
+  kind: "attributed",
+  identity: { id: "fixture.ide", displayName: "Fixture IDE" },
+  evidenceSource: "syntheticFixture",
+} as const;
+const fixtureBuildAttribution = {
+  kind: "tentative",
+  identity: { id: "fixture.build", displayName: "Fixture Build Tool" },
+  evidenceSource: "syntheticFixture",
+} as const;
+const missingAttribution = { kind: "unknown", reason: "missingEvidence" } as const;
+const staleAttribution = { kind: "stale", reason: "rowNotObserved" } as const;
+
 // Literal IPC response matching the initialized Rust fixture monitor (sequence 2).
 const initialSnapshot = {
   sequence: 2,
@@ -158,6 +171,7 @@ const initialSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: null, sampledAtUnixMs: 15_001, status: "Access denied" },
@@ -171,6 +185,7 @@ const initialSnapshot = {
       identityVerified: true,
       observedInSnapshot: false,
       relationship: { kind: "notObserved", reason: "ChildNotObserved" },
+      applicationAttribution: staleAttribution,
       name: "Fixture Worker",
       cpu: { value: null, sampledAtUnixMs: 10_000, status: "Waiting for second CPU sample" },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
@@ -187,6 +202,7 @@ const initialSnapshot = {
         kind: "candidate",
         parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
       },
+      applicationAttribution: fixtureBuildAttribution,
       name: "Fixture Candidate",
       cpu: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
       memoryRss: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
@@ -200,6 +216,7 @@ const initialSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "unresolved", reason: "ParentNotFound", parentPid: 4_999 },
+      applicationAttribution: missingAttribution,
       name: "Fixture Orphan",
       cpu: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
       memoryRss: { value: null, sampledAtUnixMs: null, status: "Not sampled" },
@@ -221,6 +238,7 @@ const completeSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 62_914_560, sampledAtUnixMs: 20_000, status: null },
@@ -237,6 +255,7 @@ const completeSnapshot = {
         kind: "resolved",
         parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
       },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Worker",
       cpu: { value: 5, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 1_048_576, sampledAtUnixMs: 20_000, status: null },
@@ -253,6 +272,7 @@ const completeSnapshot = {
         kind: "candidate",
         parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
       },
+      applicationAttribution: fixtureBuildAttribution,
       name: "Fixture Candidate",
       cpu: { value: 0, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 20_000, status: null },
@@ -266,6 +286,7 @@ const completeSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "unresolved", reason: "ParentNotFound", parentPid: 4_999 },
+      applicationAttribution: missingAttribution,
       name: "Fixture Orphan",
       cpu: { value: 0, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 20_000, status: null },
@@ -287,6 +308,7 @@ const partialSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 25_000, status: null },
       memoryRss: { value: 65_011_712, sampledAtUnixMs: 25_000, status: null },
@@ -300,6 +322,7 @@ const partialSnapshot = {
       identityVerified: true,
       observedInSnapshot: false,
       relationship: { kind: "notObserved", reason: "ChildNotObserved" },
+      applicationAttribution: staleAttribution,
       name: "Fixture Worker",
       cpu: { value: 5, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 1_048_576, sampledAtUnixMs: 20_000, status: null },
@@ -313,6 +336,7 @@ const partialSnapshot = {
       identityVerified: true,
       observedInSnapshot: false,
       relationship: { kind: "notObserved", reason: "ChildNotObserved" },
+      applicationAttribution: staleAttribution,
       name: "Fixture Candidate",
       cpu: { value: 0, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 20_000, status: null },
@@ -326,6 +350,7 @@ const partialSnapshot = {
       identityVerified: true,
       observedInSnapshot: false,
       relationship: { kind: "notObserved", reason: "ChildNotObserved" },
+      applicationAttribution: staleAttribution,
       name: "Fixture Orphan",
       cpu: { value: 0, sampledAtUnixMs: 20_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 20_000, status: null },
@@ -347,6 +372,7 @@ const recoveredSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Editor",
       cpu: { value: 20, sampledAtUnixMs: 30_000, status: null },
       memoryRss: { value: 67_108_864, sampledAtUnixMs: 30_000, status: null },
@@ -363,6 +389,7 @@ const recoveredSnapshot = {
         kind: "resolved",
         parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
       },
+      applicationAttribution: fixtureIdeAttribution,
       name: "Fixture Worker",
       cpu: { value: 10, sampledAtUnixMs: 30_000, status: null },
       memoryRss: { value: 2_097_152, sampledAtUnixMs: 30_000, status: null },
@@ -379,6 +406,7 @@ const recoveredSnapshot = {
         kind: "candidate",
         parent: { pid: 4_200, startedAtFiletimeTicks: "133485408000000001" },
       },
+      applicationAttribution: fixtureBuildAttribution,
       name: "Fixture Candidate",
       cpu: { value: 0, sampledAtUnixMs: 30_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 30_000, status: null },
@@ -392,6 +420,7 @@ const recoveredSnapshot = {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "unresolved", reason: "ParentNotFound", parentPid: 4_999 },
+      applicationAttribution: missingAttribution,
       name: "Fixture Orphan",
       cpu: { value: 0, sampledAtUnixMs: 30_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 30_000, status: null },

@@ -1,4 +1,5 @@
 mod application;
+mod application_identity;
 mod identity;
 mod metrics;
 mod relationships;
@@ -7,6 +8,10 @@ mod source;
 mod state;
 
 pub use application::{ProcessApplication, RefreshError};
+pub use application_identity::{
+    ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
+    ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
+};
 pub use identity::ProcessIdentity;
 pub use metrics::{
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuMeasurement, CpuNormalizationBasis,

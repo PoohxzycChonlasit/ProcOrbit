@@ -49,6 +49,7 @@ export function ProcessExplorer() {
   const [observationFilter, setObservationFilter] = React.useState<ObservationFilter>("all");
   const [readingFilter, setReadingFilter] = React.useState<ReadingFilter>("all");
   const [groupByName, setGroupByName] = React.useState(false);
+  const [groupByApplication, setGroupByApplication] = React.useState(false);
   const [hierarchyMode, setHierarchyMode] = React.useState(true);
   const [collapsedKeys, setCollapsedKeys] = React.useState<ReadonlySet<string>>(() => new Set());
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
@@ -306,10 +307,11 @@ export function ProcessExplorer() {
                   <Button
                     className="group-toggle"
                     variant="quiet"
-                    aria-pressed={!hierarchyMode && !groupByName}
+                    aria-pressed={!hierarchyMode && !groupByName && !groupByApplication}
                     onClick={() => {
                       setHierarchyMode(false);
                       setGroupByName(false);
+                      setGroupByApplication(false);
                     }}
                   >List</Button>
                   <Button
@@ -319,6 +321,7 @@ export function ProcessExplorer() {
                     onClick={() => {
                       setHierarchyMode(true);
                       setGroupByName(false);
+                      setGroupByApplication(false);
                     }}
                   >Relationships</Button>
                   <Button
@@ -328,13 +331,29 @@ export function ProcessExplorer() {
                     onClick={() => {
                       setGroupByName(true);
                       setHierarchyMode(false);
+                      setGroupByApplication(false);
                     }}
                   >Group names</Button>
+                  <Button
+                    className="group-toggle"
+                    variant="quiet"
+                    aria-pressed={groupByApplication}
+                    onClick={() => {
+                      setGroupByApplication(true);
+                      setGroupByName(false);
+                      setHierarchyMode(false);
+                    }}
+                  >Applications</Button>
                 </div>
               </div>
               {groupByName && (
                 <p className="grouping-note">
                   Display-name grouping only. Matching names do not verify a shared application or process relationship.
+                </p>
+              )}
+              {groupByApplication && (
+                <p className="grouping-note">
+                  Groups use explicit Rust attribution for the exact observed process lifetime. These are synthetic fixture identities; tentative, conflicting, unknown and retained rows remain separate.
                 </p>
               )}
               {hierarchyMode && (
@@ -355,6 +374,7 @@ export function ProcessExplorer() {
                   selectedKey={selectedKey}
                   sort={sort}
                   groupByName={groupByName}
+                  groupByApplication={groupByApplication}
                   hierarchy={hierarchyMode}
                   collapsedKeys={collapsedKeys}
                   forceExpand={forceExpand}

@@ -164,6 +164,23 @@ separately from per-metric values and timestamps. The desktop presents retained
 rows as stale, keeps unknown values distinct from zero, and reports missing,
 invalid, or future metric timestamps without calling them fresh.
 
+Application attribution is a separate Rust-core fact. An opaque
+`ApplicationIdentity` and its display label are carried by evidence bound to
+one exact `ProcessIdentity`; the resolver returns explicit attribution,
+tentative attribution, conflicting candidates, or unknown for missing or stale
+evidence or an unverified process lifetime. PID equality cannot verify
+application evidence when creation time is missing or zero. Process names,
+basenames, PIDs, and parent links do not create
+application identity. Only the controlled fixture currently supplies explicit
+or tentative synthetic evidence; the Windows source returns no application
+evidence. IPC preserves those states, and application grouping includes only
+currently observed, explicitly attributed rows. Tentative, conflicting,
+unknown, and retained rows stay outside application groups. Existing display
+name grouping remains a separate convenience view and does not verify an
+application. The current source does not support workspace attribution or
+verified real-world application identity, and collects no command lines,
+environment variables, or retained full executable paths.
+
 The application assigns increasing snapshot sequences and the state accepts
 only newer raw scans. Raw `ProcessObservation`/`ProcessScan` inputs are distinct
 from reconciled `ProcessSample`/`ProcessSnapshot` outputs; retained rows cannot

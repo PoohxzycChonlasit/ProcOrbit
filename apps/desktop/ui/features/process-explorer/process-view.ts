@@ -1,4 +1,5 @@
 import type {
+  ApplicationIdentityDto,
   MetricDto,
   ProcessDto,
   ProcessSnapshotDto,
@@ -75,6 +76,17 @@ export function pruneCollapsedProcessKeys(
 export interface ProcessNameGroup {
   readonly label: string;
   readonly processes: readonly ProcessDto[];
+}
+
+export interface ProcessApplicationGroup {
+  readonly key: string;
+  readonly identity: ApplicationIdentityDto;
+  readonly processes: readonly ProcessDto[];
+}
+
+export interface ProcessApplicationGrouping {
+  readonly groups: readonly ProcessApplicationGroup[];
+  readonly ungrouped: readonly ProcessDto[];
 }
 
 export type RelationshipDisplayState = "exact" | "candidate" | "noParent" | "noEvidence" | "stale" | "unresolved";
@@ -297,6 +309,33 @@ export function groupProcessesByName(processes: readonly ProcessDto[]): ProcessN
     else groups.set(key, { label, processes: [process] });
   }
   return [...groups.values()];
+}
+
+export function groupProcessesByApplicationIdentity(
+  processes: readonly ProcessDto[],
+): ProcessApplicationGrouping {
+  const groups = new Map<string, { identity: ApplicationIdentityDto; processes: ProcessDto[] }>();
+  const ungrouped: ProcessDto[] = [];
+  for (const process of processes) {
+    const attribution = process.applicationAttribution;
+    if (!process.identityVerified || !process.observedInSnapshot || attribution.kind !== "attributed") {
+      ungrouped.push(process);
+      continue;
+    }
+    const identity = attribution.identity;
+    const key = `${identity.id.length}:${identity.id}${identity.displayName}`;
+    const existing = groups.get(key);
+    if (existing) existing.processes.push(process);
+    else groups.set(key, { identity, processes: [process] });
+  }
+  return {
+    groups: [...groups.entries()]
+      .map(([key, group]) => ({ key, ...group }))
+      .sort((left, right) =>
+        collator.compare(left.identity.displayName, right.identity.displayName)
+        || collator.compare(left.identity.id, right.identity.id)),
+    ungrouped,
+  };
 }
 
 export function maximumReadableMetric(

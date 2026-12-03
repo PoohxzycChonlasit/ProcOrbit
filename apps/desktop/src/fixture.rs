@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use procorbit_core::{
+    ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
     MetricStatus, MonotonicTimestamp, ProcessApplication, ProcessIdentity, ProcessObservation,
     ProcessScan, ProcessSource,
@@ -52,6 +53,20 @@ fn editor_identity() -> ProcessIdentity {
     ProcessIdentity::from_filetime_ticks(4_200, Some(EDITOR_FILETIME_START_TICKS))
 }
 
+fn synthetic_application_evidence(
+    process_identity: ProcessIdentity,
+    application_id: &str,
+    display_name: &str,
+    kind: ApplicationIdentityEvidenceKind,
+) -> ApplicationIdentityEvidence {
+    ApplicationIdentityEvidence::new(
+        process_identity,
+        ApplicationIdentity::new(application_id, display_name)
+            .expect("fixture application identity is nonempty"),
+        kind,
+    )
+}
+
 fn editor_observation(
     counter_ns: u64,
     monotonic_ns: u64,
@@ -65,6 +80,12 @@ fn editor_observation(
         cpu(counter_ns, monotonic_ns, sampled_at_unix_ms),
         rss,
     )
+    .with_application_identity_evidence(vec![synthetic_application_evidence(
+        editor_identity(),
+        "fixture.ide",
+        "Fixture IDE",
+        ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+    )])
     .with_parent_pid(None)
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
     .with_private_commit(private_commit)
@@ -77,12 +98,19 @@ fn worker_observation(
     rss_bytes: u64,
     private_commit_bytes: u64,
 ) -> ProcessObservation {
+    let identity = ProcessIdentity::from_filetime_ticks(4_300, Some(WORKER_FILETIME_START_TICKS));
     ProcessObservation::new(
-        ProcessIdentity::from_filetime_ticks(4_300, Some(WORKER_FILETIME_START_TICKS)),
+        identity,
         Some("Fixture Worker".to_owned()),
         cpu(counter_ns, monotonic_ns, sampled_at_unix_ms),
         memory(rss_bytes, sampled_at_unix_ms),
     )
+    .with_application_identity_evidence(vec![synthetic_application_evidence(
+        identity,
+        "fixture.ide",
+        "Fixture IDE",
+        ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+    )])
     .with_parent_identity(Some(editor_identity()))
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
     .with_private_commit(memory(private_commit_bytes, sampled_at_unix_ms))
@@ -95,12 +123,20 @@ fn candidate_observation(
     rss_bytes: u64,
     private_commit_bytes: u64,
 ) -> ProcessObservation {
+    let identity =
+        ProcessIdentity::from_filetime_ticks(4_400, Some(CANDIDATE_FILETIME_START_TICKS));
     ProcessObservation::new(
-        ProcessIdentity::from_filetime_ticks(4_400, Some(CANDIDATE_FILETIME_START_TICKS)),
+        identity,
         Some("Fixture Candidate".to_owned()),
         cpu(counter_ns, monotonic_ns, sampled_at_unix_ms),
         memory(rss_bytes, sampled_at_unix_ms),
     )
+    .with_application_identity_evidence(vec![synthetic_application_evidence(
+        identity,
+        "fixture.build",
+        "Fixture Build Tool",
+        ApplicationIdentityEvidenceKind::TentativeSynthetic,
+    )])
     .with_parent_pid(Some(4_200))
     .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
     .with_private_commit(memory(private_commit_bytes, sampled_at_unix_ms))

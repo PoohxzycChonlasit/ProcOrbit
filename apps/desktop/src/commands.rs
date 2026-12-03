@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use procorbit_core::{
+    ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, PrivateMemoryKind,
     ProcessIdentity, ProcessRelationships, ProcessSnapshot,
 };
@@ -27,11 +28,89 @@ struct ProcessResponse {
     identity_verified: bool,
     observed_in_snapshot: bool,
     name: Option<String>,
+    application_attribution: ApplicationAttributionResponse,
     cpu: MetricResponse<f64>,
     memory_rss: MetricResponse<u64>,
     memory_private_commit: MetricResponse<u64>,
     memory_private_working_set: MetricResponse<u64>,
     relationship: ProcessRelationshipResponse,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplicationIdentityResponse {
+    id: String,
+    display_name: String,
+}
+
+impl From<&ApplicationIdentity> for ApplicationIdentityResponse {
+    fn from(identity: &ApplicationIdentity) -> Self {
+        Self {
+            id: identity.id().to_owned(),
+            display_name: identity.display_name().to_owned(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ApplicationAttributionResponse {
+    Attributed {
+        identity: ApplicationIdentityResponse,
+        #[serde(rename = "evidenceSource")]
+        evidence_source: &'static str,
+    },
+    Tentative {
+        identity: ApplicationIdentityResponse,
+        #[serde(rename = "evidenceSource")]
+        evidence_source: &'static str,
+    },
+    Conflicting {
+        candidates: Vec<ApplicationIdentityResponse>,
+    },
+    Unknown {
+        reason: &'static str,
+    },
+    Stale {
+        reason: &'static str,
+    },
+}
+
+fn application_attribution_response(
+    attribution: &ApplicationAttribution,
+    observed_in_snapshot: bool,
+) -> ApplicationAttributionResponse {
+    if !observed_in_snapshot {
+        return ApplicationAttributionResponse::Stale {
+            reason: "rowNotObserved",
+        };
+    }
+    match attribution {
+        ApplicationAttribution::Attributed(identity) => {
+            ApplicationAttributionResponse::Attributed {
+                identity: identity.into(),
+                evidence_source: "syntheticFixture",
+            }
+        }
+        ApplicationAttribution::Tentative(identity) => ApplicationAttributionResponse::Tentative {
+            identity: identity.into(),
+            evidence_source: "syntheticFixture",
+        },
+        ApplicationAttribution::Conflicting(candidates) => {
+            ApplicationAttributionResponse::Conflicting {
+                candidates: candidates.iter().map(Into::into).collect(),
+            }
+        }
+        ApplicationAttribution::Unknown(reason) => ApplicationAttributionResponse::Unknown {
+            reason: match reason {
+                ApplicationAttributionUnknownReason::MissingEvidence => "missingEvidence",
+                ApplicationAttributionUnknownReason::StaleEvidence => "staleEvidence",
+                ApplicationAttributionUnknownReason::UnverifiedProcessIdentity => {
+                    "identityUnverified"
+                }
+            },
+        },
+    }
 }
 
 #[derive(Serialize)]
@@ -433,6 +512,10 @@ impl ProcessResponse {
             identity_verified: identity.is_verified(),
             observed_in_snapshot,
             name: sample.name().map(str::to_owned),
+            application_attribution: application_attribution_response(
+                sample.application_attribution(),
+                observed_in_snapshot,
+            ),
             cpu: cpu_response(sample.cpu()),
             memory_rss: memory_response(sample.memory_rss()),
             memory_private_commit: memory_response(sample.memory_private_commit()),
@@ -530,11 +613,15 @@ pub(crate) fn get_process_resource_aggregate(
 #[cfg(test)]
 mod tests {
     use super::{
-        ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot, cpu_response,
-        current_snapshot, refresh_snapshot, resource_aggregate_for_snapshot,
+        ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot,
+        application_attribution_response, cpu_response, current_snapshot, refresh_snapshot,
+        resource_aggregate_for_snapshot,
     };
     use crate::fixture::initialized_monitor;
-    use procorbit_core::{Metric, MetricStatus, ParentResolution, ProcessIdentity};
+    use procorbit_core::{
+        ApplicationAttribution, ApplicationAttributionUnknownReason, Metric, MetricStatus,
+        ParentResolution, ProcessIdentity,
+    };
 
     fn row_by_pid(rows: &[serde_json::Value], pid: u32) -> &serde_json::Value {
         rows.iter().find(|row| row["pid"] == pid).unwrap()
@@ -600,6 +687,10 @@ mod tests {
         assert_eq!(retained["startedAtFiletimeTicks"], "133485408000000002");
         assert_eq!(retained["startedAtUnixMs"], 1_704_067_200_000_u64);
         assert_eq!(retained["observedInSnapshot"], false);
+        assert_eq!(
+            retained["applicationAttribution"],
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
+        );
         assert_eq!(retained["memoryRss"]["value"], 0);
         assert_eq!(retained["memoryRss"]["sampledAtUnixMs"], 10_000);
         assert_eq!(retained["memoryPrivateCommit"]["value"], 0);
@@ -615,6 +706,14 @@ mod tests {
         );
 
         assert_eq!(observed["observedInSnapshot"], true);
+        assert_eq!(
+            observed["applicationAttribution"],
+            serde_json::json!({
+                "kind": "attributed",
+                "identity": { "id": "fixture.ide", "displayName": "Fixture IDE" },
+                "evidenceSource": "syntheticFixture"
+            })
+        );
         assert_eq!(observed["memoryRss"]["value"], serde_json::Value::Null);
         assert_eq!(observed["memoryRss"]["status"], "Access denied");
         assert_eq!(observed["memoryRss"]["sampledAtUnixMs"], 15_001);
@@ -655,6 +754,10 @@ mod tests {
         );
         assert_eq!(retained_child["observedInSnapshot"], false);
         assert_eq!(
+            retained_child["applicationAttribution"],
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
+        );
+        assert_eq!(
             retained_child["relationship"],
             serde_json::json!({
                 "kind": "notObserved",
@@ -670,6 +773,16 @@ mod tests {
                     "startedAtFiletimeTicks": "133485408000000001"
                 }
             })
+        );
+        assert_eq!(candidate["applicationAttribution"]["kind"], "tentative");
+        assert_eq!(
+            candidate["applicationAttribution"]["evidenceSource"],
+            "syntheticFixture"
+        );
+        assert_eq!(orphan["applicationAttribution"]["kind"], "unknown");
+        assert_eq!(
+            orphan["applicationAttribution"]["reason"],
+            "missingEvidence"
         );
         assert_eq!(
             orphan["relationship"],
@@ -696,6 +809,7 @@ mod tests {
                 }
             })
         );
+        assert_eq!(exact_child["applicationAttribution"]["kind"], "attributed");
         assert_eq!(
             complete_candidate["relationship"]["kind"], "candidate",
             "PID-only evidence must not become an exact link"
@@ -959,6 +1073,19 @@ mod tests {
         let refreshed = refresh_snapshot(&mut monitor).unwrap();
         assert_eq!(refreshed.sequence, 3);
         assert!(refreshed.complete);
+    }
+
+    #[test]
+    fn ipc_preserves_unverified_application_identity_reason() {
+        let attribution = ApplicationAttribution::Unknown(
+            ApplicationAttributionUnknownReason::UnverifiedProcessIdentity,
+        );
+        let response = application_attribution_response(&attribution, true);
+
+        assert_eq!(
+            serde_json::to_value(response).expect("attribution serializes"),
+            serde_json::json!({ "kind": "unknown", "reason": "identityUnverified" })
+        );
     }
 
     #[test]

@@ -2,6 +2,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+use crate::application_identity::{
+    ApplicationAttribution, ApplicationIdentityEvidence, resolve_application_attribution,
+};
 use crate::{CpuCounterSample, CpuMeasurement, MemoryBytes, Metric, ProcessIdentity};
 
 /// Raw source observation. CPU input is a cumulative counter; utilization is
@@ -10,6 +13,7 @@ use crate::{CpuCounterSample, CpuMeasurement, MemoryBytes, Metric, ProcessIdenti
 pub struct ProcessObservation {
     identity: ProcessIdentity,
     name: Option<String>,
+    application_identity_evidence: Vec<ApplicationIdentityEvidence>,
     parent_evidence: ParentEvidence,
     cpu_counter: Metric<CpuCounterSample>,
     memory_rss: Metric<MemoryBytes>,
@@ -27,12 +31,23 @@ impl ProcessObservation {
         Self {
             identity,
             name,
+            application_identity_evidence: Vec::new(),
             parent_evidence: ParentEvidence::Unknown,
             cpu_counter,
             memory_rss,
             memory_private_working_set: Metric::unknown(crate::MetricStatus::NotSampled),
             memory_private_commit: Metric::unknown(crate::MetricStatus::NotSampled),
         }
+    }
+
+    /// Attach explicit application identity evidence scoped to this exact
+    /// process lifetime. Name and parent evidence are never promoted here.
+    pub fn with_application_identity_evidence(
+        mut self,
+        evidence: Vec<ApplicationIdentityEvidence>,
+    ) -> Self {
+        self.application_identity_evidence = evidence;
+        self
     }
 
     /// Attach parent PID evidence. This is a candidate lookup only; it is never
@@ -108,6 +123,7 @@ impl ProcessObservation {
 pub struct ProcessSample {
     identity: ProcessIdentity,
     name: Option<String>,
+    application_attribution: ApplicationAttribution,
     parent_evidence: ParentEvidence,
     cpu: Metric<CpuMeasurement>,
     memory_rss: Metric<MemoryBytes>,
@@ -123,6 +139,10 @@ impl ProcessSample {
         Self {
             identity: observation.identity,
             name: observation.name.clone(),
+            application_attribution: resolve_application_attribution(
+                observation.identity,
+                &observation.application_identity_evidence,
+            ),
             parent_evidence: observation.parent_evidence,
             cpu,
             memory_rss: observation.memory_rss.clone(),
@@ -137,6 +157,10 @@ impl ProcessSample {
 
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    pub const fn application_attribution(&self) -> &ApplicationAttribution {
+        &self.application_attribution
     }
 
     pub const fn parent_pid(&self) -> Option<u32> {

@@ -35,6 +35,7 @@ import {
   maximumReadableMetric,
   resolveSelectedProcess,
   pruneCollapsedProcessKeys,
+  groupProcessesByApplicationIdentity,
   sortProcesses,
   flattenProcessHierarchy,
   indexProcessHierarchyNodes,
@@ -62,6 +63,7 @@ const process = (overrides: Partial<ProcessDto> = {}): ProcessDto => ({
   identityVerified: true,
   observedInSnapshot: true,
   relationship: { kind: "noEvidence" },
+  applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
   name: "Fixture Editor",
   cpu: metric(17.5),
   memoryRss: metric(58_720_256),
@@ -706,6 +708,7 @@ test("IPC decoding preserves FILETIME as a decimal string", () => {
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noParent" },
+      applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
@@ -900,6 +903,109 @@ test("browser fixture follows the controlled Rust refresh, failure, and recovery
   });
 });
 
+test("application attribution IPC preserves evidence states and rejects stale-state mismatches", () => {
+  const states = [
+    {
+      kind: "attributed",
+      identity: { id: "fixture.ide", displayName: "Fixture IDE" },
+      evidenceSource: "syntheticFixture",
+    },
+    {
+      kind: "tentative",
+      identity: { id: "fixture.build", displayName: "Fixture Build Tool" },
+      evidenceSource: "syntheticFixture",
+    },
+    {
+      kind: "conflicting",
+      candidates: [
+        { id: "fixture.alpha", displayName: "Fixture Alpha" },
+        { id: "fixture.beta", displayName: "Fixture Beta" },
+      ],
+    },
+    { kind: "unknown", reason: "missingEvidence" },
+  ] as const;
+
+  for (const applicationAttribution of states) {
+    const decoded = parseProcessSnapshot({
+      sequence: 1,
+      sampledAtUnixMs: 15_000,
+      complete: true,
+      processes: [process({ applicationAttribution })],
+    });
+    assert.deepEqual(decoded.processes[0]?.applicationAttribution, applicationAttribution);
+  }
+
+  const retained = parseProcessSnapshot({
+    sequence: 2,
+    sampledAtUnixMs: 20_000,
+    complete: false,
+    processes: [process({
+      observedInSnapshot: false,
+      applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+    })],
+  });
+  assert.deepEqual(retained.processes[0]?.applicationAttribution, {
+    kind: "stale",
+    reason: "rowNotObserved",
+  });
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [process({
+      applicationAttribution: ({
+        kind: "attributed",
+        identity: { id: "x", displayName: "X" },
+        evidenceSource: "processName",
+      }) as unknown as ProcessDto["applicationAttribution"],
+    })],
+  }), /unsupported application evidence source/i);
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [process({
+      applicationAttribution: { kind: "conflicting", candidates: [{ id: "x", displayName: "X" }] },
+    })],
+  }), /conflicting application evidence/i);
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [process({ applicationAttribution: { kind: "stale", reason: "rowNotObserved" } })],
+  }), /does not match row observation/i);
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [process({
+      applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
+    })],
+  }), /verified process identity as unverified/i);
+});
+
+test("IPC rejects application evidence without a verified process lifetime", () => {
+  const attribution = {
+    kind: "attributed",
+    identity: { id: "fixture.ide", displayName: "Fixture IDE" },
+    evidenceSource: "syntheticFixture",
+  } as const;
+
+  for (const startedAtFiletimeTicks of [null, "0", "not-a-filetime"]) {
+    assert.throws(() => parseProcessSnapshot({
+      sequence: 1,
+      sampledAtUnixMs: 15_000,
+      complete: true,
+      processes: [process({
+        startedAtFiletimeTicks,
+        identityVerified: true,
+        applicationAttribution: attribution,
+      })],
+    }), /verified process lifetime identity/i);
+  }
+});
+
 test("real Tauri IPC takes precedence over the browser fixture", async () => {
   const commands: string[] = [];
   const tauriSnapshot = { sequence: 77, sampledAtUnixMs: 77_000, complete: true, processes: [] };
@@ -941,6 +1047,10 @@ test("FILETIME identity validation accepts only canonical in-range decimal strin
       identityVerified: true,
       observedInSnapshot: true,
       relationship: { kind: "noEvidence" },
+      applicationAttribution: {
+        kind: "unknown",
+        reason: index === 0 ? "missingEvidence" : "identityUnverified",
+      },
       name: "FILETIME boundary fixture",
       cpu: { value: 1, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 15_000, status: null },
@@ -989,6 +1099,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         identityVerified: false,
         observedInSnapshot: true,
         relationship: { kind: "noEvidence" },
+        applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
         name: "Missing identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 1_024, sampledAtUnixMs: 14_500, status: null },
@@ -1002,6 +1113,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         identityVerified: true,
         observedInSnapshot: true,
         relationship: { kind: "noEvidence" },
+        applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
         name: "Invalid identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 2_048, sampledAtUnixMs: 14_500, status: null },
@@ -1063,6 +1175,85 @@ test("name grouping preserves individual process rows and keeps unnamed rows sep
   assert.deepEqual(groups.map((group) => group.label), ["Same Name", "Unknown process name", "Unknown process name"]);
   assert.deepEqual(groups[0]?.processes, [first, second]);
   assert.deepEqual(groups.slice(1).map((group) => group.processes.length), [1, 1]);
+});
+
+test("application grouping uses explicit Rust attribution and keeps uncertain rows separate", () => {
+  const editor = process({
+    pid: 6_200,
+    name: "Same Display Name",
+    applicationAttribution: {
+      kind: "attributed",
+      identity: { id: "fixture.ide", displayName: "Fixture IDE" },
+      evidenceSource: "syntheticFixture",
+    },
+  });
+  const worker = process({
+    pid: 6_210,
+    startedAtFiletimeTicks: "133485408000000002",
+    name: "Fixture Worker",
+    applicationAttribution: {
+      kind: "attributed",
+      identity: { id: "fixture.ide", displayName: "Fixture IDE" },
+      evidenceSource: "syntheticFixture",
+    },
+  });
+  const sameNameDifferentApp = process({
+    pid: 6_300,
+    startedAtFiletimeTicks: "133485408000000003",
+    name: "Same Display Name",
+    applicationAttribution: {
+      kind: "attributed",
+      identity: { id: "fixture.editor.other", displayName: "Other Editor" },
+      evidenceSource: "syntheticFixture",
+    },
+  });
+  const tentative = process({
+    pid: 6_400,
+    startedAtFiletimeTicks: "133485408000000004",
+    applicationAttribution: {
+      kind: "tentative",
+      identity: { id: "fixture.agent", displayName: "Fixture Agent" },
+      evidenceSource: "syntheticFixture",
+    },
+  });
+  const conflicting = process({
+    pid: 6_500,
+    startedAtFiletimeTicks: "133485408000000005",
+    applicationAttribution: {
+      kind: "conflicting",
+      candidates: [
+        { id: "fixture.alpha", displayName: "Fixture Alpha" },
+        { id: "fixture.beta", displayName: "Fixture Beta" },
+      ],
+    },
+  });
+  const unknown = process({ pid: 6_600, startedAtFiletimeTicks: "133485408000000006" });
+  const stale = process({
+    pid: 6_700,
+    startedAtFiletimeTicks: "133485408000000007",
+    observedInSnapshot: false,
+    applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+  });
+  const unverifiedAttribution = process({
+    pid: 6_800,
+    startedAtFiletimeTicks: null,
+    identityVerified: false,
+    applicationAttribution: {
+      kind: "attributed",
+      identity: { id: "fixture.unverified", displayName: "Unverified Fixture" },
+      evidenceSource: "syntheticFixture",
+    },
+  });
+
+  const grouping = groupProcessesByApplicationIdentity([
+    editor, worker, sameNameDifferentApp, tentative, conflicting, unknown, stale, unverifiedAttribution,
+  ]);
+
+  assert.deepEqual(
+    grouping.groups.map((group) => [group.identity.id, group.processes.map((row) => row.pid)]),
+    [["fixture.ide", [6_200, 6_210]], ["fixture.editor.other", [6_300]]],
+  );
+  assert.deepEqual(grouping.ungrouped, [tentative, conflicting, unknown, stale, unverifiedAttribution]);
 });
 
 test("relative resource scales exclude missing, invalid, and future-dated readings", () => {

@@ -22,6 +22,7 @@ import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-sna
 import {
   buildProcessHierarchy,
   flattenProcessHierarchy,
+  groupProcessesByApplicationIdentity,
   groupProcessesByName,
   indexProcessHierarchyNodes,
 } from "./process-view";
@@ -39,6 +40,7 @@ export interface ProcessTableProps {
   readonly selectedKey: string | null;
   readonly sort: ProcessSort;
   readonly groupByName: boolean;
+  readonly groupByApplication: boolean;
   readonly hierarchy: boolean;
   readonly collapsedKeys: ReadonlySet<string>;
   readonly forceExpand: boolean;
@@ -208,6 +210,7 @@ export function ProcessTable({
   selectedKey,
   sort,
   groupByName,
+  groupByApplication,
   hierarchy,
   collapsedKeys,
   forceExpand,
@@ -219,6 +222,9 @@ export function ProcessTable({
   onToggleCollapse,
 }: ProcessTableProps) {
   const groups = groupByName ? groupProcessesByName(processes) : null;
+  const applicationGrouping = groupByApplication
+    ? groupProcessesByApplicationIdentity(processes)
+    : null;
   const hierarchyRoots = hierarchy
     ? buildProcessHierarchy(snapshot.processes, processes, snapshotToken, sort)
     : [];
@@ -300,6 +306,7 @@ export function ProcessTable({
         Controlled process snapshot. All values are synthetic fixture data. Resource bars compare readable values with the largest readable value in this snapshot.
         {hierarchy ? " Nesting shows only exact, currently observed lifetime links from Rust; tentative and unresolved rows stay detached." : ""}
         {groupByName ? " Grouping uses displayed process name only; it does not verify application identity or process relationships." : ""}
+        {groupByApplication ? " Application groups use explicit current Rust attribution. Fixture identities are synthetic; tentative, conflicting, unknown, and stale rows remain ungrouped." : ""}
       </TableCaption>
       <TableHeader>
         <TableRow>
@@ -310,7 +317,36 @@ export function ProcessTable({
           <TableHead>Observation</TableHead>
         </TableRow>
       </TableHeader>
-      {groups
+      {applicationGrouping
+        ? <>
+            {applicationGrouping.groups.map((group) => (
+              <TableBody key={group.key}>
+                <TableRow className="process-group-row">
+                  <th className="process-group-heading" scope="rowgroup" colSpan={5}>
+                    <span>{group.identity.displayName}</span>
+                    <span className="process-group-count">
+                      Synthetic attribution · {group.identity.id} · {group.processes.length} process rows
+                    </span>
+                  </th>
+                </TableRow>
+                {group.processes.map((process) => processRow(process, null, () => {}))}
+              </TableBody>
+            ))}
+            {applicationGrouping.ungrouped.length > 0 && (
+              <TableBody>
+                <TableRow className="process-group-row">
+                  <th className="process-group-heading" scope="rowgroup" colSpan={5}>
+                    <span>Not grouped by application</span>
+                    <span className="process-group-count">
+                      Tentative, conflicting, unknown, or stale attribution · individual rows
+                    </span>
+                  </th>
+                </TableRow>
+                {applicationGrouping.ungrouped.map((process) => processRow(process, null, () => {}))}
+              </TableBody>
+            )}
+          </>
+        : groups
         ? groups.map((group, index) => (
             <TableBody key={`group:${index}`}>
               <TableRow className="process-group-row">

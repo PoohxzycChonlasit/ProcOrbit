@@ -44,6 +44,29 @@ export type ProcessRelationshipDto =
       readonly observedParent?: ProcessIdentityReferenceDto;
     };
 
+export interface ApplicationIdentityDto {
+  readonly id: string;
+  readonly displayName: string;
+}
+
+export type ApplicationAttributionDto =
+  | {
+      readonly kind: "attributed";
+      readonly identity: ApplicationIdentityDto;
+      readonly evidenceSource: "syntheticFixture";
+    }
+  | {
+      readonly kind: "tentative";
+      readonly identity: ApplicationIdentityDto;
+      readonly evidenceSource: "syntheticFixture";
+    }
+  | { readonly kind: "conflicting"; readonly candidates: readonly ApplicationIdentityDto[] }
+  | {
+      readonly kind: "unknown";
+      readonly reason: "missingEvidence" | "staleEvidence" | "identityUnverified";
+    }
+  | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
+
 export interface ProcessDto {
   readonly pid: number;
   readonly startedAtFiletimeTicks: string | null;
@@ -51,6 +74,7 @@ export interface ProcessDto {
   readonly identityVerified: boolean;
   readonly observedInSnapshot: boolean;
   readonly relationship: ProcessRelationshipDto;
+  readonly applicationAttribution: ApplicationAttributionDto;
   readonly name: string | null;
   readonly cpu: MetricDto<number>;
   readonly memoryRss: MetricDto<number>;
@@ -407,6 +431,49 @@ function parseProcessRelationship(value: unknown): ProcessRelationshipDto {
   throw new Error("Snapshot contains an unknown parent relationship kind.");
 }
 
+function parseApplicationIdentity(value: unknown): ApplicationIdentityDto {
+  if (!isRecord(value)
+    || typeof value.id !== "string"
+    || value.id.trim().length === 0
+    || typeof value.displayName !== "string"
+    || value.displayName.trim().length === 0) {
+    throw new Error("Snapshot contains an invalid application identity.");
+  }
+  return { id: value.id, displayName: value.displayName };
+}
+
+function parseApplicationAttribution(value: unknown): ApplicationAttributionDto {
+  if (!isRecord(value) || typeof value.kind !== "string") {
+    throw new Error("Snapshot contains invalid application attribution.");
+  }
+  if (value.kind === "attributed" || value.kind === "tentative") {
+    if (value.evidenceSource !== "syntheticFixture") {
+      throw new Error("Snapshot contains an unsupported application evidence source.");
+    }
+    return {
+      kind: value.kind,
+      identity: parseApplicationIdentity(value.identity),
+      evidenceSource: "syntheticFixture",
+    };
+  }
+  if (value.kind === "conflicting" && Array.isArray(value.candidates)) {
+    const candidates = value.candidates.map(parseApplicationIdentity);
+    const uniqueIdentities = new Set(candidates.map(({ id, displayName }) => `${id.length}:${id}${displayName}`));
+    if (candidates.length < 2 || uniqueIdentities.size !== candidates.length) {
+      throw new Error("Snapshot contains invalid conflicting application evidence.");
+    }
+    return { kind: "conflicting", candidates };
+  }
+  if (value.kind === "unknown" && (value.reason === "missingEvidence"
+    || value.reason === "staleEvidence" || value.reason === "identityUnverified")) {
+    return { kind: "unknown", reason: value.reason };
+  }
+  if (value.kind === "stale" && value.reason === "rowNotObserved") {
+    return { kind: "stale", reason: "rowNotObserved" };
+  }
+  throw new Error("Snapshot contains an unknown application attribution state.");
+}
+
 function parseProcess(value: unknown): ProcessDto {
   if (!isRecord(value)) throw new Error("Snapshot contains an invalid process record.");
   if (!Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
@@ -417,6 +484,20 @@ function parseProcess(value: unknown): ProcessDto {
     ? value.startedAtFiletimeTicks
     : null;
   const identityVerified = verifiedFiletimeTicks(value.identityVerified, ticks) !== null;
+  const observedInSnapshot = value.observedInSnapshot === true;
+  const applicationAttribution = parseApplicationAttribution(value.applicationAttribution);
+  if (observedInSnapshot === (applicationAttribution.kind === "stale")) {
+    throw new Error("Snapshot application attribution does not match row observation state.");
+  }
+  if (!identityVerified && observedInSnapshot
+    && (applicationAttribution.kind !== "unknown"
+      || applicationAttribution.reason !== "identityUnverified")) {
+    throw new Error("Application attribution requires a verified process lifetime identity.");
+  }
+  if (identityVerified && applicationAttribution.kind === "unknown"
+    && applicationAttribution.reason === "identityUnverified") {
+    throw new Error("Application attribution marks a verified process identity as unverified.");
+  }
   const parsedCpu = parseMetric(value.cpu, "cpu");
   const cpu = identityVerified || parsedCpu.value === null
     ? parsedCpu
@@ -431,8 +512,9 @@ function parseProcess(value: unknown): ProcessDto {
     startedAtFiletimeTicks: ticks,
     startedAtUnixMs: numberOrInvalid(value.startedAtUnixMs),
     identityVerified,
-    observedInSnapshot: value.observedInSnapshot === true,
+    observedInSnapshot,
     relationship: parseProcessRelationship(value.relationship),
+    applicationAttribution,
     name: typeof value.name === "string" ? value.name : null,
     cpu,
     memoryRss: parseMetric(value.memoryRss, "memory"),

@@ -3,8 +3,10 @@ mod fixture;
 mod isolation;
 mod navigation;
 
+#[cfg(not(test))]
 use std::sync::Mutex;
 
+#[cfg(not(test))]
 fn main() {
     let (verification_id, profile_root) =
         isolation::VerificationId::parse_launch_args(std::env::args_os().skip(1))
