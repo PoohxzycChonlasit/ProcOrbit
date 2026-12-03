@@ -99,7 +99,7 @@ test("production out replacement is planned only with its explicit switch", () =
   assert.deepEqual(plan, { kind: "replace-out", directory: resolve(projectRoot, "out") });
 });
 
-test("direct Next build cannot bypass the checked npm output workflow", () => {
+test("production Next build without wrapper approval is rejected", () => {
   assert.throws(
     () => resolveNextBuildOutput({
       phase: "phase-production-build",
@@ -130,8 +130,25 @@ test("checked isolated Next build selects only its approved export destination",
         PROCORBIT_NEXT_BUILD_APPROVED: "isolated",
         PROCORBIT_NEXT_ISOLATED_DIST_DIR: isolatedDirectory,
       },
+      exists: () => false,
     }),
     { kind: "isolated", distDir: isolatedDirectory },
+  );
+});
+
+test("direct Next build rejects an existing isolated destination even with a supplied approval marker", () => {
+  assert.throws(
+    () => resolveNextBuildOutput({
+      phase: "phase-production-build",
+      command: "build",
+      projectRoot,
+      environment: {
+        PROCORBIT_NEXT_BUILD_APPROVED: "isolated",
+        PROCORBIT_NEXT_ISOLATED_DIST_DIR: isolatedDirectory,
+      },
+      exists: (path) => path === resolve(projectRoot, isolatedDirectory),
+    }),
+    /already exists/i,
   );
 });
 

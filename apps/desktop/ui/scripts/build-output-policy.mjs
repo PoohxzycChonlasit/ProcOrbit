@@ -20,6 +20,20 @@ function pathEntryExists(path) {
   }
 }
 
+function freshIsolatedDirectory(root, requested, exists) {
+  if (!isolatedOutputPattern.test(requested)) {
+    throw new Error(`${isolatedOutputVariable} must match .next-procorbit-*`);
+  }
+  const directory = resolve(root, requested);
+  if (relative(root, directory).replaceAll("\\", "/") !== requested) {
+    throw new Error("Isolated output must remain a direct project-local sibling directory.");
+  }
+  if (exists(directory)) {
+    throw new Error(`Isolated output already exists: ${requested}`);
+  }
+  return directory;
+}
+
 export function planBuildOutput({
   mode = "build",
   projectRoot: root,
@@ -44,16 +58,7 @@ export function planBuildOutput({
     if (allowOutRegeneration) {
       throw new Error("Isolated output and ui/out regeneration cannot be combined.");
     }
-    if (!isolatedOutputPattern.test(requested)) {
-      throw new Error(`${isolatedOutputVariable} must match .next-procorbit-*`);
-    }
-    const directory = resolve(root, requested);
-    if (relative(root, directory).replaceAll("\\", "/") !== requested) {
-      throw new Error("Isolated output must remain a direct project-local sibling directory.");
-    }
-    if (exists(directory)) {
-      throw new Error(`Isolated output already exists: ${requested}`);
-    }
+    const directory = freshIsolatedDirectory(root, requested, exists);
     return { kind: "isolated", directory };
   }
 
@@ -78,7 +83,9 @@ export function resolveNextBuildOutput({
   productionBuildPhase = "phase-production-build",
   developmentServerPhase = "phase-development-server",
   command = process.argv[2],
+  projectRoot: root = projectRoot,
   environment = process.env,
+  exists = pathEntryExists,
 } = {}) {
   if (phase === developmentServerPhase) return { kind: "non-build" };
   if (phase !== productionBuildPhase) {
@@ -92,8 +99,8 @@ export function resolveNextBuildOutput({
 
   if (approved === "isolated"
     && requested !== undefined
-    && isolatedOutputPattern.test(requested)
     && !allowOutRegeneration) {
+    freshIsolatedDirectory(root, requested, exists);
     return { kind: "isolated", distDir: requested };
   }
 

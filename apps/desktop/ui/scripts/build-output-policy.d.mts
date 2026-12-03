@@ -16,7 +16,9 @@ export function resolveNextBuildOutput(options?: {
   productionBuildPhase?: string;
   developmentServerPhase?: string;
   command?: string;
+  projectRoot?: string;
   environment?: Record<string, string | undefined>;
+  exists?: (path: string) => boolean;
 }):
   | { kind: "isolated"; distDir: string }
   | { kind: "replace-out" }
