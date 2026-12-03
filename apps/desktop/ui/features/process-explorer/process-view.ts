@@ -267,6 +267,23 @@ export function flattenProcessHierarchy(
   return rows;
 }
 
+export function indexProcessHierarchyNodes(
+  roots: readonly ProcessHierarchyNode[],
+): Map<string, ProcessHierarchyNode> {
+  const nodes = new Map<string, ProcessHierarchyNode>();
+  const pending = [...roots].reverse();
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!node) continue;
+    nodes.set(node.key, node);
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      const child = node.children[index];
+      if (child) pending.push(child);
+    }
+  }
+  return nodes;
+}
+
 
 export function groupProcessesByName(processes: readonly ProcessDto[]): ProcessNameGroup[] {
   const groups = new Map<string, { label: string; processes: ProcessDto[] }>();

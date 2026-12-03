@@ -23,6 +23,7 @@ import {
   buildProcessHierarchy,
   flattenProcessHierarchy,
   groupProcessesByName,
+  indexProcessHierarchyNodes,
 } from "./process-view";
 import type {
   ProcessHierarchyNode,
@@ -224,12 +225,7 @@ export function ProcessTable({
   const hierarchyRows = hierarchy
     ? flattenProcessHierarchy(hierarchyRoots, forceExpand ? new Set() : collapsedKeys)
     : [];
-  const nodeByKey = new Map<string, ProcessHierarchyNode>();
-  const indexNode = (node: ProcessHierarchyNode) => {
-    nodeByKey.set(node.key, node);
-    node.children.forEach(indexNode);
-  };
-  hierarchyRoots.forEach(indexNode);
+  const nodeByKey = indexProcessHierarchyNodes(hierarchyRoots);
   const buttonRefs = React.useRef(new Map<string, HTMLButtonElement>());
   const pendingFocusKey = React.useRef<string | null>(null);
   React.useLayoutEffect(() => {

@@ -37,6 +37,7 @@ import {
   pruneCollapsedProcessKeys,
   sortProcesses,
   flattenProcessHierarchy,
+  indexProcessHierarchyNodes,
 } from "../features/process-explorer/process-view.ts";
 import {
   initialSnapshotLifecycleState,
@@ -295,10 +296,13 @@ test("a deep verified relationship chain expands without losing rows", () => {
 
   const tree = buildProcessHierarchy(processes, processes, 1, { field: "pid", direction: "asc" });
   const rows = flattenProcessHierarchy(tree, new Set());
+  const indexedNodes = indexProcessHierarchyNodes(tree);
 
   assert.equal(tree.length, 1);
   assert.equal(rows.length, processes.length);
   assert.equal(rows.at(-1)?.depth, processes.length - 1);
+  assert.equal(indexedNodes.size, processes.length);
+  assert.equal(indexedNodes.get(rows.at(-1)?.key ?? "")?.key, rows.at(-1)?.key);
 });
 
 const snapshot = (processes: ProcessDto[], sequence = 2): ProcessSnapshotDto => ({
