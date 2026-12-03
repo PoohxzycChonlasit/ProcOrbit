@@ -226,8 +226,12 @@ exact FILETIME creation ticks as a decimal string for JavaScript-safe identity
 transport, separate display time, row observation state, and distinct RSS,
 private-commit, and private-working-set metrics with their own values, statuses,
 and timestamps. Aggregate monotonic-window and byte totals also cross IPC as
-decimal strings so JavaScript does not round them. Unsupported private working
-set remains unavailable. The fixture app has no shell, filesystem,
+decimal strings so JavaScript does not round them. Workspace association is a
+separate Rust-owned field: observed fixture rows report `unavailable` because
+workspace evidence is not collected; retained rows report `stale`. Application
+identity, workload role, and parent links do not imply workspace ownership.
+Origin evidence is not collected or exposed. Unsupported private working set
+remains unavailable. The fixture app has no shell, filesystem,
 remote-content, or process-mutation plugin. Its local assets use a restrictive
 content security policy. Tauri documents that registered commands otherwise
 apply across windows and provides `AppManifest::commands` and capabilities for

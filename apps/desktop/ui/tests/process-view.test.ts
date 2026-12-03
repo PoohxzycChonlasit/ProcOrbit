@@ -71,6 +71,9 @@ const process = (overrides: Partial<ProcessDto> = {}): ProcessDto => ({
   relationship: { kind: "noEvidence" },
   applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
   workloadRoleAttribution: { kind: "unknown", reason: "missingEvidence" },
+  workspaceAssociation: overrides.observedInSnapshot === false
+    ? { kind: "stale", reason: "rowNotObserved" }
+    : { kind: "unavailable", reason: "evidenceNotCollected" },
   name: "Fixture Editor",
   cpu: metric(17.5),
   memoryRss: metric(58_720_256),
@@ -731,6 +734,7 @@ test("IPC decoding preserves FILETIME as a decimal string", () => {
       relationship: { kind: "noParent" },
       applicationAttribution: { kind: "unknown", reason: "missingEvidence" },
       workloadRoleAttribution: { kind: "unknown", reason: "missingEvidence" },
+      workspaceAssociation: { kind: "unavailable", reason: "evidenceNotCollected" },
       name: "Fixture Editor",
       cpu: { value: 17.5, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 10_000, status: null },
@@ -1044,6 +1048,7 @@ test("application attribution IPC preserves evidence states and rejects stale-st
       observedInSnapshot: false,
       applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
       workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workspaceAssociation: { kind: "stale", reason: "rowNotObserved" },
     })],
   });
   assert.deepEqual(retained.processes[0]?.applicationAttribution, {
@@ -1150,6 +1155,7 @@ test("workload role IPC preserves synthetic evidence states and rejects invalid 
       observedInSnapshot: false,
       applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
       workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workspaceAssociation: { kind: "stale", reason: "rowNotObserved" },
     } as unknown as ProcessDto],
   });
   assert.deepEqual(
@@ -1187,6 +1193,68 @@ test("workload role IPC preserves synthetic evidence states and rejects invalid 
       },
     }],
   }), /verified process lifetime/i);
+});
+
+test("workspace association is explicitly unavailable or stale, never inferred", () => {
+  const unavailable = { kind: "unavailable", reason: "evidenceNotCollected" } as const;
+  const current = parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [{ ...process(), workspaceAssociation: unavailable }],
+  });
+  assert.deepEqual(current.processes[0]?.workspaceAssociation, unavailable);
+
+  const stale = { kind: "stale", reason: "rowNotObserved" } as const;
+  const retained = parseProcessSnapshot({
+    sequence: 2,
+    sampledAtUnixMs: 20_000,
+    complete: false,
+    processes: [{
+      ...process(),
+      observedInSnapshot: false,
+      applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workspaceAssociation: stale,
+    }],
+  });
+  assert.deepEqual(retained.processes[0]?.workspaceAssociation, stale);
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 3,
+    sampledAtUnixMs: 25_000,
+    complete: true,
+    processes: [{ ...process(), workspaceAssociation: stale }],
+  }), /workspace association does not match row observation state/i);
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 4,
+    sampledAtUnixMs: 30_000,
+    complete: false,
+    processes: [{
+      ...process(),
+      observedInSnapshot: false,
+      applicationAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workloadRoleAttribution: { kind: "stale", reason: "rowNotObserved" },
+      workspaceAssociation: unavailable,
+    }],
+  }), /workspace association does not match row observation state/i);
+
+  const missing = { ...process() } as unknown as Record<string, unknown>;
+  delete missing.workspaceAssociation;
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [missing],
+  }), /workspace association/i);
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 1,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [{ ...process(), workspaceAssociation: { kind: "attributed", label: "guess" } }],
+  }), /workspace association/i);
 });
 
 test("IPC rejects application evidence without a verified process lifetime", () => {
@@ -1259,6 +1327,7 @@ test("FILETIME identity validation accepts only canonical in-range decimal strin
         kind: "unknown",
         reason: index === 0 ? "missingEvidence" : "identityUnverified",
       },
+      workspaceAssociation: { kind: "unavailable", reason: "evidenceNotCollected" },
       name: "FILETIME boundary fixture",
       cpu: { value: 1, sampledAtUnixMs: 15_000, status: null },
       memoryRss: { value: 0, sampledAtUnixMs: 15_000, status: null },
@@ -1309,6 +1378,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         relationship: { kind: "noEvidence" },
         applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
         workloadRoleAttribution: { kind: "unknown", reason: "identityUnverified" },
+        workspaceAssociation: { kind: "unavailable", reason: "evidenceNotCollected" },
         name: "Missing identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 1_024, sampledAtUnixMs: 14_500, status: null },
@@ -1324,6 +1394,7 @@ test("IPC decoding withholds CPU values when creation-time identity is missing o
         relationship: { kind: "noEvidence" },
         applicationAttribution: { kind: "unknown", reason: "identityUnverified" },
         workloadRoleAttribution: { kind: "unknown", reason: "identityUnverified" },
+        workspaceAssociation: { kind: "unavailable", reason: "evidenceNotCollected" },
         name: "Invalid identity fixture",
         cpu: metricPayload,
         memoryRss: { value: 2_048, sampledAtUnixMs: 14_500, status: null },

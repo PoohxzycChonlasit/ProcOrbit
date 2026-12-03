@@ -7,6 +7,7 @@ mod snapshot;
 mod source;
 mod state;
 mod workload_role;
+mod workspace_association;
 
 pub use application::{ProcessApplication, RefreshError};
 pub use application_identity::{
@@ -30,3 +31,4 @@ pub use state::{IdentityChangeReason, ProcessState, ProcessTransition};
 pub use workload_role::{
     WorkloadRole, WorkloadRoleAttribution, WorkloadRoleEvidence, WorkloadRoleUnknownReason,
 };
+pub use workspace_association::{WorkspaceAssociation, WorkspaceAssociationUnavailableReason};

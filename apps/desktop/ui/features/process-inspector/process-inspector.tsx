@@ -174,6 +174,15 @@ function workloadRoleAttributionSummary(process: ProcessDto): string {
   }
 }
 
+function workspaceAssociationSummary(process: ProcessDto): string {
+  switch (process.workspaceAssociation.kind) {
+    case "unavailable":
+      return "Unavailable · workspace evidence is not collected";
+    case "stale":
+      return "Stale · row was not observed in the current snapshot; association is withheld";
+  }
+}
+
 type ResourceAggregateState =
   | { readonly kind: "idle" }
   | { readonly kind: "loading" }
@@ -493,6 +502,10 @@ export function ProcessInspector({
           <div className="detail-row">
             <dt>Workload role</dt>
             <dd>{workloadRoleAttributionSummary(process)}</dd>
+          </div>
+          <div className="detail-row">
+            <dt>Workspace association</dt>
+            <dd>{workspaceAssociationSummary(process)}</dd>
           </div>
           <div className="detail-row">
             <dt>Parent relationship</dt>

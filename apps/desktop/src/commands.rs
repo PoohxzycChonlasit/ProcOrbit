@@ -4,7 +4,7 @@ use procorbit_core::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, PrivateMemoryKind,
     ProcessIdentity, ProcessRelationships, ProcessSnapshot, WorkloadRole, WorkloadRoleAttribution,
-    WorkloadRoleUnknownReason,
+    WorkloadRoleUnknownReason, WorkspaceAssociation, WorkspaceAssociationUnavailableReason,
 };
 use serde::Serialize;
 use tauri::{State, WebviewWindow};
@@ -31,6 +31,7 @@ struct ProcessResponse {
     name: Option<String>,
     application_attribution: ApplicationAttributionResponse,
     workload_role_attribution: WorkloadRoleAttributionResponse,
+    workspace_association: WorkspaceAssociationResponse,
     cpu: MetricResponse<f64>,
     memory_rss: MetricResponse<u64>,
     memory_private_commit: MetricResponse<u64>,
@@ -169,6 +170,31 @@ fn workload_role_name(role: WorkloadRole) -> &'static str {
         WorkloadRole::BuildTool => "buildTool",
         WorkloadRole::CodingAgent => "codingAgent",
         WorkloadRole::Worker => "worker",
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum WorkspaceAssociationResponse {
+    Unavailable { reason: &'static str },
+    Stale { reason: &'static str },
+}
+
+fn workspace_association_response(
+    association: &WorkspaceAssociation,
+    observed_in_snapshot: bool,
+) -> WorkspaceAssociationResponse {
+    if !observed_in_snapshot {
+        return WorkspaceAssociationResponse::Stale {
+            reason: "rowNotObserved",
+        };
+    }
+    match association {
+        WorkspaceAssociation::Unavailable(
+            WorkspaceAssociationUnavailableReason::EvidenceNotCollected,
+        ) => WorkspaceAssociationResponse::Unavailable {
+            reason: "evidenceNotCollected",
+        },
     }
 }
 
@@ -579,6 +605,10 @@ impl ProcessResponse {
                 sample.workload_role_attribution(),
                 observed_in_snapshot,
             ),
+            workspace_association: workspace_association_response(
+                sample.workspace_association(),
+                observed_in_snapshot,
+            ),
             cpu: cpu_response(sample.cpu()),
             memory_rss: memory_response(sample.memory_rss()),
             memory_private_commit: memory_response(sample.memory_private_commit()),
@@ -763,6 +793,10 @@ mod tests {
             retained["workloadRoleAttribution"],
             serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
         );
+        assert_eq!(
+            retained["workspaceAssociation"],
+            serde_json::json!({ "kind": "stale", "reason": "rowNotObserved" })
+        );
         assert_eq!(retained["memoryRss"]["value"], 0);
         assert_eq!(retained["memoryRss"]["sampledAtUnixMs"], 10_000);
         assert_eq!(retained["memoryPrivateCommit"]["value"], 0);
@@ -778,6 +812,10 @@ mod tests {
         );
 
         assert_eq!(observed["observedInSnapshot"], true);
+        assert_eq!(
+            observed["workspaceAssociation"],
+            serde_json::json!({ "kind": "unavailable", "reason": "evidenceNotCollected" })
+        );
         assert_eq!(
             observed["applicationAttribution"],
             serde_json::json!({

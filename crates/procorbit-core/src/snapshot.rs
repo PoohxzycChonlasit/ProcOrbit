@@ -8,7 +8,9 @@ use crate::application_identity::{
 use crate::workload_role::{
     WorkloadRoleAttribution, WorkloadRoleEvidence, resolve_workload_role_attribution,
 };
-use crate::{CpuCounterSample, CpuMeasurement, MemoryBytes, Metric, ProcessIdentity};
+use crate::{
+    CpuCounterSample, CpuMeasurement, MemoryBytes, Metric, ProcessIdentity, WorkspaceAssociation,
+};
 
 /// Raw source observation. CPU input is a cumulative counter; utilization is
 /// derived by the core from consecutive observations of one verified lifetime.
@@ -137,6 +139,7 @@ pub struct ProcessSample {
     name: Option<String>,
     application_attribution: ApplicationAttribution,
     workload_role_attribution: WorkloadRoleAttribution,
+    workspace_association: WorkspaceAssociation,
     parent_evidence: ParentEvidence,
     cpu: Metric<CpuMeasurement>,
     memory_rss: Metric<MemoryBytes>,
@@ -160,6 +163,7 @@ impl ProcessSample {
                 observation.identity,
                 &observation.workload_role_evidence,
             ),
+            workspace_association: WorkspaceAssociation::evidence_not_collected(),
             parent_evidence: observation.parent_evidence,
             cpu,
             memory_rss: observation.memory_rss.clone(),
@@ -182,6 +186,10 @@ impl ProcessSample {
 
     pub const fn workload_role_attribution(&self) -> &WorkloadRoleAttribution {
         &self.workload_role_attribution
+    }
+
+    pub const fn workspace_association(&self) -> &WorkspaceAssociation {
+        &self.workspace_association
     }
 
     pub const fn parent_pid(&self) -> Option<u32> {

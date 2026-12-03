@@ -82,6 +82,10 @@ export type WorkloadRoleAttributionDto =
     }
   | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
 
+export type WorkspaceAssociationDto =
+  | { readonly kind: "unavailable"; readonly reason: "evidenceNotCollected" }
+  | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
+
 export interface ProcessDto {
   readonly pid: number;
   readonly startedAtFiletimeTicks: string | null;
@@ -91,6 +95,7 @@ export interface ProcessDto {
   readonly relationship: ProcessRelationshipDto;
   readonly applicationAttribution: ApplicationAttributionDto;
   readonly workloadRoleAttribution: WorkloadRoleAttributionDto;
+  readonly workspaceAssociation: WorkspaceAssociationDto;
   readonly name: string | null;
   readonly cpu: MetricDto<number>;
   readonly memoryRss: MetricDto<number>;
@@ -530,6 +535,19 @@ function parseWorkloadRoleAttribution(value: unknown): WorkloadRoleAttributionDt
   throw new Error("Snapshot contains an unknown workload role attribution state.");
 }
 
+function parseWorkspaceAssociation(value: unknown): WorkspaceAssociationDto {
+  if (!isRecord(value) || typeof value.kind !== "string") {
+    throw new Error("Snapshot contains invalid workspace association.");
+  }
+  if (value.kind === "unavailable" && value.reason === "evidenceNotCollected") {
+    return { kind: "unavailable", reason: "evidenceNotCollected" };
+  }
+  if (value.kind === "stale" && value.reason === "rowNotObserved") {
+    return { kind: "stale", reason: "rowNotObserved" };
+  }
+  throw new Error("Snapshot contains an unsupported workspace association state.");
+}
+
 function parseProcess(value: unknown): ProcessDto {
   if (!isRecord(value)) throw new Error("Snapshot contains an invalid process record.");
   if (!Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
@@ -543,11 +561,15 @@ function parseProcess(value: unknown): ProcessDto {
   const observedInSnapshot = value.observedInSnapshot === true;
   const applicationAttribution = parseApplicationAttribution(value.applicationAttribution);
   const workloadRoleAttribution = parseWorkloadRoleAttribution(value.workloadRoleAttribution);
+  const workspaceAssociation = parseWorkspaceAssociation(value.workspaceAssociation);
   if (observedInSnapshot === (applicationAttribution.kind === "stale")) {
     throw new Error("Snapshot application attribution does not match row observation state.");
   }
   if (observedInSnapshot === (workloadRoleAttribution.kind === "stale")) {
     throw new Error("Snapshot workload role attribution does not match row observation state.");
+  }
+  if (observedInSnapshot === (workspaceAssociation.kind === "stale")) {
+    throw new Error("Snapshot workspace association does not match row observation state.");
   }
   if (!identityVerified && observedInSnapshot
     && (applicationAttribution.kind !== "unknown"
@@ -585,6 +607,7 @@ function parseProcess(value: unknown): ProcessDto {
     relationship: parseProcessRelationship(value.relationship),
     applicationAttribution,
     workloadRoleAttribution,
+    workspaceAssociation,
     name: typeof value.name === "string" ? value.name : null,
     cpu,
     memoryRss: parseMetric(value.memoryRss, "memory"),

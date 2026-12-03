@@ -75,9 +75,11 @@ mod tests {
     use std::convert::Infallible;
 
     use crate::{
-        Metric, MetricStatus, ProcessApplication, ProcessIdentity, ProcessObservation, ProcessScan,
+        ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind, Metric,
+        MetricStatus, ProcessApplication, ProcessIdentity, ProcessObservation, ProcessScan,
         ProcessSnapshot, ProcessSource, WorkloadRole, WorkloadRoleAttribution,
-        WorkloadRoleEvidence, WorkloadRoleUnknownReason,
+        WorkloadRoleEvidence, WorkloadRoleUnknownReason, WorkspaceAssociation,
+        WorkspaceAssociationUnavailableReason,
     };
 
     struct OneScan(Option<ProcessScan>);
@@ -232,6 +234,36 @@ mod tests {
                 WorkloadRole::CodingAgent,
                 WorkloadRole::Worker,
             ]),
+        );
+    }
+
+    #[test]
+    fn workspace_association_stays_unavailable_without_workspace_evidence() {
+        let identity = ProcessIdentity::from_filetime_ticks(4_200, Some(100));
+        let application = ApplicationIdentity::new("fixture.ide", "Fixture IDE")
+            .expect("fixture application identity is valid");
+        let sample = accepted_snapshot(vec![
+            observation(
+                identity,
+                "same-name.exe",
+                vec![evidence(identity, WorkloadRole::Editor)],
+            )
+            .with_application_identity_evidence(vec![ApplicationIdentityEvidence::new(
+                identity,
+                application,
+                ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+            )])
+            .with_parent_pid(Some(4_100)),
+        ])
+        .processes()[0]
+            .clone();
+
+        assert_eq!(
+            sample.workspace_association(),
+            &WorkspaceAssociation::Unavailable(
+                WorkspaceAssociationUnavailableReason::EvidenceNotCollected,
+            ),
+            "application identity, workload role, and parent PID do not prove a workspace",
         );
     }
 }
