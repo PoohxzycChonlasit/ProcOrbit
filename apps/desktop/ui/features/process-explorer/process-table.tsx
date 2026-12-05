@@ -309,10 +309,7 @@ export function ProcessTable({
   return (
     <Table className="process-table">
       <TableCaption>
-        Controlled process snapshot. All values are synthetic fixture data. Resource bars compare readable values with the largest readable value in this snapshot.
-        {hierarchy ? " Nesting shows only exact, currently observed lifetime links from Rust; tentative and unresolved rows stay detached." : ""}
-        {groupByName ? " Grouping uses displayed process name only; it does not verify application identity or process relationships." : ""}
-        {groupByApplication ? " Application groups use explicit current Rust attribution. Fixture identities are synthetic; tentative, conflicting, unknown, and stale rows remain ungrouped." : ""}
+        Resource bars scale to the largest readable value in this snapshot.
       </TableCaption>
       <TableHeader>
         <TableRow>
@@ -328,11 +325,13 @@ export function ProcessTable({
             {applicationGrouping.groups.map((group) => (
               <TableBody key={group.key}>
                 <TableRow className="process-group-row">
-                  <th className="process-group-heading" scope="rowgroup" colSpan={5}>
-                    <span>{group.identity.displayName}</span>
-                    <span className="process-group-count">
-                      Synthetic attribution · {group.identity.id} · {group.processes.length} process rows
-                    </span>
+                  <th className="process-group-cell" scope="rowgroup" colSpan={5}>
+                    <div className="process-group-heading">
+                      <span>{group.identity.displayName}</span>
+                      <span className="process-group-count">
+                        Synthetic attribution · {group.identity.id} · {group.processes.length} process rows
+                      </span>
+                    </div>
                   </th>
                 </TableRow>
                 {group.processes.map((process) => processRow(process, null, () => {}))}
@@ -341,11 +340,13 @@ export function ProcessTable({
             {applicationGrouping.ungrouped.length > 0 && (
               <TableBody>
                 <TableRow className="process-group-row">
-                  <th className="process-group-heading" scope="rowgroup" colSpan={5}>
-                    <span>Not grouped by application</span>
-                    <span className="process-group-count">
-                      Tentative, conflicting, unknown, or stale attribution · individual rows
-                    </span>
+                  <th className="process-group-cell" scope="rowgroup" colSpan={5}>
+                    <div className="process-group-heading">
+                      <span>Not grouped by application</span>
+                      <span className="process-group-count">
+                        Tentative, conflicting, unknown, or stale attribution · individual rows
+                      </span>
+                    </div>
                   </th>
                 </TableRow>
                 {applicationGrouping.ungrouped.map((process) => processRow(process, null, () => {}))}
@@ -356,9 +357,11 @@ export function ProcessTable({
         ? groups.map((group, index) => (
             <TableBody key={`group:${index}`}>
               <TableRow className="process-group-row">
-                <th className="process-group-heading" scope="rowgroup" colSpan={5}>
-                  <span>{group.label}</span>
-                  <span className="process-group-count">{group.processes.length} rows · same displayed name</span>
+                <th className="process-group-cell" scope="rowgroup" colSpan={5}>
+                  <div className="process-group-heading">
+                    <span>{group.label}</span>
+                    <span className="process-group-count">{group.processes.length} rows · same displayed name</span>
+                  </div>
                 </th>
               </TableRow>
               {group.processes.map((process) => processRow(process, null, () => {}))}

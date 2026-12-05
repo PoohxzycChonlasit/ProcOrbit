@@ -46,6 +46,9 @@ function errorMessage(error: SnapshotLoadError): string | null {
   return null;
 }
 
+const SNAPSHOT_COVERAGE_EXPLANATION =
+  "Counts include finite observed readings with valid timestamps, including zero. Retained or invalid readings are excluded. Older samples show their age, and partial snapshots may omit processes.";
+
 export function ProcessExplorer() {
   const [lifecycle, dispatch] = React.useReducer(
     reduceSnapshotLifecycle,
@@ -301,9 +304,13 @@ export function ProcessExplorer() {
               <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateWorkingSet.validSampleCount, snapshotCoverage.observedRows)}</dd>
             </div>
           </dl>
-          <p className="snapshot-coverage-note">
-            Counts include observed rows with finite values and valid timestamps; measured zero counts. Older samples remain counted and show age per row. Partial scans may omit processes.
+          <p className="snapshot-coverage-note snapshot-coverage-note-wide">
+            {SNAPSHOT_COVERAGE_EXPLANATION}
           </p>
+          <details className="snapshot-coverage-note-compact">
+            <summary>How to read coverage</summary>
+            <p className="snapshot-coverage-note">{SNAPSHOT_COVERAGE_EXPLANATION}</p>
+          </details>
         </section>
       )}
 
@@ -331,27 +338,29 @@ export function ProcessExplorer() {
                 <span className="result-count">{visibleProcesses.length} matching of {snapshot.processes.length} snapshot rows</span>
               </div>
               <div className="process-controls" role="group" aria-label="Process view controls">
-                <label className="filter-control">
-                  <span>Observation</span>
-                  <select
-                    value={observationFilter}
-                    onChange={(event) => setObservationFilter(event.currentTarget.value as ObservationFilter)}
-                  >
-                    <option value="all">All rows</option>
-                    <option value="observed">Observed in snapshot</option>
-                    <option value="retained">Retained rows</option>
-                  </select>
-                </label>
-                <label className="filter-control">
-                  <span>Readings</span>
-                  <select
-                    value={readingFilter}
-                    onChange={(event) => setReadingFilter(event.currentTarget.value as ReadingFilter)}
-                  >
-                    <option value="all">All readings</option>
-                    <option value="unavailable">Unavailable / invalid (CPU, RSS, commit)</option>
-                  </select>
-                </label>
+                <div className="process-filters" role="group" aria-label="Process filters">
+                  <label className="filter-control">
+                    <span>Observation</span>
+                    <select
+                      value={observationFilter}
+                      onChange={(event) => setObservationFilter(event.currentTarget.value as ObservationFilter)}
+                    >
+                      <option value="all">All rows</option>
+                      <option value="observed">Observed in snapshot</option>
+                      <option value="retained">Retained rows</option>
+                    </select>
+                  </label>
+                  <label className="filter-control">
+                    <span>Readings</span>
+                    <select
+                      value={readingFilter}
+                      onChange={(event) => setReadingFilter(event.currentTarget.value as ReadingFilter)}
+                    >
+                      <option value="all">All readings</option>
+                      <option value="unavailable">Unavailable / invalid (CPU, RSS, commit)</option>
+                    </select>
+                  </label>
+                </div>
                 <div className="process-view-mode" role="group" aria-label="Process display mode">
                   <Button
                     className="group-toggle"
@@ -397,17 +406,17 @@ export function ProcessExplorer() {
               </div>
               {groupByName && (
                 <p className="grouping-note">
-                  Display-name grouping only. Matching names do not verify a shared application or process relationship.
+                  Groups match displayed names only; they do not confirm process or application identity.
                 </p>
               )}
               {groupByApplication && (
                 <p className="grouping-note">
-                  Groups use explicit Rust attribution for the exact observed process lifetime. These are synthetic fixture identities; tentative, conflicting, unknown and retained rows remain separate.
+                  Only explicit current attribution is grouped; tentative, conflicting, unknown, and retained rows stay separate.
                 </p>
               )}
               {hierarchyMode && (
                 <p className="grouping-note hierarchy-note">
-                  Only exact parent identities observed in this snapshot are nested. PID-only candidates, unknown evidence, and retained rows stay separate.
+                  Only exact parent lifetimes observed in this snapshot are nested; candidates and retained rows stay separate.
                 </p>
               )}
               {visibleProcesses.length === 0 ? (

@@ -161,8 +161,10 @@ function runBuild(mode) {
   process.exitCode = result.status ?? 1;
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : undefined;
-if (invokedPath === fileURLToPath(import.meta.url)) {
+async function runBuildPolicyCli() {
+  const invokedPath = process.argv[1] ? resolve(process.argv[1]) : undefined;
+  if (invokedPath !== fileURLToPath(import.meta.url)) return;
+
   const arguments_ = process.argv.slice(2);
   const run = arguments_.includes("--run");
   const writeCandidateManifest = arguments_.includes("--write-candidate-manifest");
@@ -214,3 +216,8 @@ if (invokedPath === fileURLToPath(import.meta.url)) {
     prepareBuild(mode);
   }
 }
+
+void runBuildPolicyCli().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

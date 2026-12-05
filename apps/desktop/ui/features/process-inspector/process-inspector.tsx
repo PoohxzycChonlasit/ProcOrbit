@@ -257,7 +257,7 @@ function ResourceAggregateSummary({
     <section className="inspector-section resource-aggregate-section" aria-labelledby="subtree-resources-heading">
       <h3 id="subtree-resources-heading" className="inspector-section-title">Process subtree resources</h3>
       <p className="resource-aggregate-note">
-        This process and exact observed descendants. Tentative parent links are excluded.
+        Includes this process and exact observed descendants only.
       </p>
       {state.kind === "loading" && <p className="resource-aggregate-state" role="status">Loading resource summary…</p>}
       {state.kind === "unavailable" && <p className="resource-aggregate-state" role="status">{state.message}</p>}
@@ -271,7 +271,7 @@ function ResourceAggregateSummary({
           <div className="resource-aggregate-metric" data-resource="cpu">
             <span className="resource-aggregate-label">Host-normalized CPU</span>
             {state.aggregate.cpu.buckets.length > 1 && (
-              <p className="resource-aggregate-note">Different sampling windows are shown separately and are not added.</p>
+              <p className="resource-aggregate-note">Different sampling windows are not added together.</p>
             )}
             {state.aggregate.cpu.buckets.length > 0 ? (
               <ul className="resource-aggregate-buckets">
@@ -375,7 +375,7 @@ function ResourceAggregateSummary({
             )}
           </div>
           <p className="resource-aggregate-note">
-            RSS remains per process; shared pages prevent treating its sum as unique physical memory.
+            RSS is per process; shared pages make its sum non-unique.
           </p>
         </>
       )}
@@ -465,7 +465,12 @@ export function ProcessInspector({
           <h2 id="inspector-title" className="inspector-title">
             {process.name ?? "Unknown process"}
           </h2>
-          <p className="inspector-pid">PID {process.pid}</p>
+          <div className="inspector-header-meta">
+            <span className="inspector-pid">PID {process.pid}</span>
+            <span className="inspector-observation" data-observed={process.observedInSnapshot ? "true" : "false"}>
+              {observationText(process.observedInSnapshot)}
+            </span>
+          </div>
         </div>
         <Button
           ref={closeButtonRef}
@@ -480,24 +485,10 @@ export function ProcessInspector({
       </header>
 
       <section className="inspector-section" aria-labelledby="identity-heading">
-        <h3 id="identity-heading" className="inspector-section-title">Identity</h3>
-        <dl className="detail-list">
+        <h3 id="identity-heading" className="inspector-section-title">Attribution</h3>
+        <dl className="detail-list inspector-attribution">
           <div className="detail-row">
-            <dt>Lifetime identity</dt>
-            <dd>{identityVerified ? "Verified · PID and creation time" : "Creation time unavailable · lifetime unverified"}</dd>
-          </div>
-          {startTime && (
-            <div className="detail-row">
-              <dt>Start time (display)</dt>
-              <dd>{startTime}</dd>
-            </div>
-          )}
-          <div className="detail-row">
-            <dt>Observation</dt>
-            <dd>{observationText(process.observedInSnapshot)}</dd>
-          </div>
-          <div className="detail-row">
-            <dt>Application attribution</dt>
+            <dt>Application</dt>
             <dd>{applicationAttributionSummary(process)}</dd>
           </div>
           <div className="detail-row">
@@ -505,23 +496,38 @@ export function ProcessInspector({
             <dd>{workloadRoleAttributionSummary(process)}</dd>
           </div>
           <div className="detail-row">
-            <dt>Workspace association</dt>
+            <dt>Workspace</dt>
             <dd>{workspaceAssociationSummary(process)}</dd>
           </div>
-          <div className="detail-row">
-            <dt>Parent relationship</dt>
-            <dd>{relationship.text}</dd>
-          </div>
-          {relationship.parent && (
-            <div className="detail-row">
-              <dt>{relationship.candidate ? "Candidate parent" : "Parent process"}</dt>
-              <dd>
-                {relationship.parent.name ?? "Unknown process"} · PID {relationship.parent.pid}
-                {relationship.candidate ? " · tentative" : " · exact lifetime"}
-              </dd>
-            </div>
-          )}
         </dl>
+        <details className="inspector-evidence">
+          <summary>Identity and relationship evidence</summary>
+          <dl className="detail-list">
+            <div className="detail-row">
+              <dt>Lifetime identity</dt>
+              <dd>{identityVerified ? "Verified · PID and creation time" : "Creation time unavailable · lifetime unverified"}</dd>
+            </div>
+            {startTime && (
+              <div className="detail-row">
+                <dt>Start time (display)</dt>
+                <dd>{startTime}</dd>
+              </div>
+            )}
+            <div className="detail-row">
+              <dt>Parent relationship</dt>
+              <dd>{relationship.text}</dd>
+            </div>
+            {relationship.parent && (
+              <div className="detail-row">
+                <dt>{relationship.candidate ? "Candidate parent" : "Parent process"}</dt>
+                <dd>
+                  {relationship.parent.name ?? "Unknown process"} · PID {relationship.parent.pid}
+                  {relationship.candidate ? " · tentative" : " · exact lifetime"}
+                </dd>
+              </div>
+            )}
+          </dl>
+        </details>
       </section>
 
       <ResourceAggregateSummary
@@ -560,8 +566,6 @@ export function ProcessInspector({
           formatValue={formatMemoryBytes}
         />
       </section>
-
-      <p className="inspector-fixture-note">Synthetic fixture data · read only</p>
     </aside>
   );
 }
