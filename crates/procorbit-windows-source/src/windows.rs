@@ -563,8 +563,15 @@ mod tests {
     use super::*;
     use procorbit_core::ProcessApplication;
     use std::collections::{HashMap, VecDeque};
+    use std::convert::Infallible;
+    use std::ffi::OsStr;
+    use std::hint::black_box;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+
+    const SELF_SMOKE_OPT_IN: &str = "PROCORBIT_RUN_WINDOWS_ADAPTER_SELF_SMOKE";
+    const SELF_SMOKE_MAX_INTERVAL: Duration = Duration::from_secs(10);
 
     #[derive(Clone)]
     enum EnumerationStep {
@@ -1309,5 +1316,530 @@ mod tests {
         );
         assert_eq!(observation.memory_rss().value().unwrap().value(), 30);
         assert_eq!(api.process_drop_count(), 1);
+    }
+
+    fn self_smoke_opted_in(value: Option<&OsStr>) -> bool {
+        value == Some(OsStr::new("1"))
+    }
+
+    #[test]
+    fn native_self_smoke_requires_exact_opt_in_value() {
+        assert!(!self_smoke_opted_in(None));
+        assert!(!self_smoke_opted_in(Some(OsStr::new("0"))));
+        assert!(!self_smoke_opted_in(Some(OsStr::new("true"))));
+        assert!(self_smoke_opted_in(Some(OsStr::new("1"))));
+    }
+
+    struct SelfOnlyRecordingApi {
+        inner: SystemWindowsApi,
+        target_pid: u32,
+        memory_reads: Vec<RawMemoryCounters>,
+        processor_counts: Vec<u32>,
+    }
+
+    impl WindowsApi for SelfOnlyRecordingApi {
+        type Handle = OwnedProcessHandle;
+
+        fn enumerate_process_ids(&mut self, _buffer: &mut [u32]) -> Result<u32, ApiFailure> {
+            panic!("the one-process native smoke must never enumerate process IDs");
+        }
+
+        fn open_process(&mut self, pid: u32) -> Result<Self::Handle, ApiFailure> {
+            assert_eq!(
+                pid, self.target_pid,
+                "native smoke escaped its self-PID boundary"
+            );
+            self.inner.open_process(pid)
+        }
+
+        fn process_times(&mut self, handle: &Self::Handle) -> Result<RawProcessTimes, ApiFailure> {
+            self.inner.process_times(handle)
+        }
+
+        fn memory_counters(
+            &mut self,
+            handle: &Self::Handle,
+        ) -> Result<RawMemoryCounters, ApiFailure> {
+            let reading = self.inner.memory_counters(handle)?;
+            self.memory_reads.push(reading);
+            Ok(reading)
+        }
+
+        fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {
+            self.inner.image_basename(handle)
+        }
+
+        fn active_processor_count(&mut self) -> u32 {
+            let count = self.inner.active_processor_count();
+            self.processor_counts.push(count);
+            count
+        }
+
+        fn monotonic_timestamp_ns(&mut self) -> Option<u64> {
+            self.inner.monotonic_timestamp_ns()
+        }
+
+        fn wall_timestamp_unix_ms(&mut self) -> Option<u64> {
+            self.inner.wall_timestamp_unix_ms()
+        }
+    }
+
+    struct SelfObservationRead {
+        observation: ProcessObservation,
+        cpu_reference_before: RawProcessTimes,
+        cpu_reference_after: RawProcessTimes,
+        cpu_reference_before_monotonic_ns: u64,
+        cpu_reference_after_monotonic_ns: u64,
+        processor_count_reference_before: u32,
+        processor_count_reference_after: u32,
+        memory_reference_before: RawMemoryCounters,
+        memory_reference_after: RawMemoryCounters,
+        memory_reference_before_unix_ms: u64,
+        memory_reference_after_unix_ms: u64,
+        wall_before_unix_ms: u64,
+        wall_after_unix_ms: u64,
+        adapter_memory: RawMemoryCounters,
+    }
+
+    fn reference_self_process_times() -> RawProcessTimes {
+        let process = unsafe { GetCurrentProcess() };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let succeeded =
+            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if succeeded == 0 {
+            panic!(
+                "reference GetProcessTimes for the current process failed ({})",
+                unsafe { GetLastError() }
+            );
+        }
+        RawProcessTimes {
+            creation_filetime_ticks: filetime_ticks(creation),
+            kernel_time_100ns: filetime_ticks(kernel),
+            user_time_100ns: filetime_ticks(user),
+        }
+    }
+
+    fn reference_self_memory_counters() -> RawMemoryCounters {
+        let process = unsafe { GetCurrentProcess() };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let bytes = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>())
+            .expect("reference memory counter size fits in u32");
+        counters.cb = bytes;
+        let succeeded = unsafe {
+            K32GetProcessMemoryInfo(
+                process,
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX)
+                    .cast::<PROCESS_MEMORY_COUNTERS>(),
+                bytes,
+            )
+        };
+        if succeeded == 0 {
+            panic!(
+                "reference K32GetProcessMemoryInfo for the current process failed ({})",
+                unsafe { GetLastError() }
+            );
+        }
+        RawMemoryCounters {
+            working_set_bytes: u64::try_from(counters.WorkingSetSize)
+                .expect("working set fits in u64"),
+            private_commit_bytes: u64::try_from(counters.PrivateUsage)
+                .expect("private commit fits in u64"),
+        }
+    }
+
+    fn reference_active_processor_count() -> u32 {
+        unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+    }
+
+    fn reference_self_memory_at() -> (RawMemoryCounters, u64) {
+        let memory = reference_self_memory_counters();
+        let sampled_at = system_time_unix_ms(SystemTime::now())
+            .expect("reference wall-clock timestamp is available");
+        (memory, sampled_at)
+    }
+
+    fn observe_self_process(
+        api: &mut SelfOnlyRecordingApi,
+        clock_domain: ClockDomainId,
+    ) -> SelfObservationRead {
+        let pid = std::process::id();
+        assert_eq!(pid, api.target_pid);
+
+        let cpu_reference_before_monotonic_ns = api
+            .monotonic_timestamp_ns()
+            .expect("reference monotonic clock is available");
+        let cpu_reference_before = reference_self_process_times();
+        let (memory_reference_before, memory_reference_before_unix_ms) = reference_self_memory_at();
+        let processor_count_reference_before = reference_active_processor_count();
+        let wall_before_unix_ms = system_time_unix_ms(SystemTime::now())
+            .expect("wall-clock timestamp before observation is available");
+
+        let handle = api
+            .open_process(pid)
+            .expect("the test runner can open its own process with query-only rights");
+        let observation = observe_process(api, handle, pid, clock_domain);
+
+        let wall_after_unix_ms = system_time_unix_ms(SystemTime::now())
+            .expect("wall-clock timestamp after observation is available");
+        let cpu_reference_after = reference_self_process_times();
+        let (memory_reference_after, memory_reference_after_unix_ms) = reference_self_memory_at();
+        let processor_count_reference_after = reference_active_processor_count();
+        let cpu_reference_after_monotonic_ns = api
+            .monotonic_timestamp_ns()
+            .expect("reference monotonic clock is available");
+        let adapter_memory = *api
+            .memory_reads
+            .last()
+            .expect("the adapter made one recorded memory read");
+
+        SelfObservationRead {
+            observation,
+            cpu_reference_before,
+            cpu_reference_after,
+            cpu_reference_before_monotonic_ns,
+            cpu_reference_after_monotonic_ns,
+            processor_count_reference_before,
+            processor_count_reference_after,
+            memory_reference_before,
+            memory_reference_after,
+            memory_reference_before_unix_ms,
+            memory_reference_after_unix_ms,
+            wall_before_unix_ms,
+            wall_after_unix_ms,
+            adapter_memory,
+        }
+    }
+
+    struct SelfObservationSequence(VecDeque<ProcessObservation>);
+
+    impl ProcessSource for SelfObservationSequence {
+        type Error = Infallible;
+
+        fn scan(&mut self) -> Result<ProcessScan, Self::Error> {
+            let observation = self
+                .0
+                .pop_front()
+                .expect("the native smoke supplies exactly two self observations");
+            let sampled_at = [
+                observation.cpu_counter().sampled_at_unix_ms(),
+                observation.memory_rss().sampled_at_unix_ms(),
+                observation.memory_private_commit().sampled_at_unix_ms(),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .expect("at least one self-process metric carries its wall-clock sample time");
+            // This is deliberately partial and contains only the target PID;
+            // it is not presented as a complete system snapshot.
+            Ok(ProcessScan::new(sampled_at, false, vec![observation])
+                .expect("a single self-PID observation has no duplicate row"))
+        }
+    }
+
+    fn process_cpu_100ns(times: RawProcessTimes) -> u64 {
+        times
+            .kernel_time_100ns
+            .checked_add(times.user_time_100ns)
+            .expect("kernel and user CPU counters fit in u64")
+    }
+
+    fn sampled_memory(metric: &Metric<MemoryBytes>) -> (u64, u64) {
+        let value = metric.value().expect("native memory metric is measured");
+        let sampled_at = metric
+            .sampled_at_unix_ms()
+            .expect("measured native memory metric has a wall-clock timestamp");
+        (value.value(), sampled_at)
+    }
+
+    fn bounded_self_cpu_work() -> u64 {
+        let started = Instant::now();
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        while started.elapsed() < Duration::from_millis(125) {
+            state = state
+                .rotate_left(7)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(1);
+            black_box(state);
+        }
+        black_box(state)
+    }
+
+    #[test]
+    #[ignore = "requires exact environment opt-in and an exact single-test invocation"]
+    fn native_current_process_adapter_smoke() {
+        let opt_in = std::env::var_os(SELF_SMOKE_OPT_IN);
+        assert!(
+            self_smoke_opted_in(opt_in.as_deref()),
+            "set {SELF_SMOKE_OPT_IN}=1 for this exact ignored test only"
+        );
+
+        let pid = std::process::id();
+        let native_pid = unsafe { GetCurrentProcessId() };
+        assert_eq!(
+            native_pid, pid,
+            "Win32 and Rust self-PID references disagree"
+        );
+
+        let executable = std::env::current_exe().expect("test runner executable path is available");
+        let expected_basename = executable
+            .file_name()
+            .expect("test runner executable has a basename")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut api = SelfOnlyRecordingApi {
+            inner: SystemWindowsApi::new(),
+            target_pid: pid,
+            memory_reads: Vec::new(),
+            processor_counts: Vec::new(),
+        };
+        let clock_domain = ClockDomainId::new(u64::MAX);
+        let first = observe_self_process(&mut api, clock_domain);
+        let workload_result = bounded_self_cpu_work();
+        let second = observe_self_process(&mut api, clock_domain);
+
+        let first_identity = first.observation.identity();
+        let second_identity = second.observation.identity();
+        assert_eq!(first_identity.pid(), pid);
+        assert_eq!(second_identity.pid(), pid);
+        assert!(first_identity.is_verified());
+        assert!(second_identity.is_verified());
+        let creation_filetime = first_identity
+            .started_at_filetime_ticks()
+            .expect("first current-process identity has creation FILETIME");
+        assert_ne!(creation_filetime, 0);
+        assert_eq!(
+            second_identity.started_at_filetime_ticks(),
+            Some(creation_filetime)
+        );
+        for reading in [&first, &second] {
+            assert_eq!(
+                reading.cpu_reference_before.creation_filetime_ticks,
+                creation_filetime
+            );
+            assert_eq!(
+                reading.cpu_reference_after.creation_filetime_ticks,
+                creation_filetime
+            );
+        }
+
+        for reading in [&first, &second] {
+            assert_eq!(
+                reading.observation.name().map(str::to_ascii_lowercase),
+                Some(expected_basename.to_ascii_lowercase())
+            );
+        }
+
+        let first_cpu = measured_cpu(&first.observation);
+        let second_cpu = measured_cpu(&second.observation);
+        assert_eq!(first_cpu.unit(), CpuCounterUnit::hundred_nanoseconds());
+        assert_eq!(second_cpu.unit(), CpuCounterUnit::hundred_nanoseconds());
+        assert_eq!(first_cpu.monotonic().clock_domain(), clock_domain);
+        assert_eq!(second_cpu.monotonic().clock_domain(), clock_domain);
+        assert_eq!(first_cpu.normalization(), second_cpu.normalization());
+        assert_eq!(api.processor_counts.len(), 2);
+        assert!(api.processor_counts.iter().all(|count| *count > 0));
+        assert_eq!(
+            first_cpu.normalization().logical_cpu_count(),
+            api.processor_counts[0]
+        );
+        assert_eq!(
+            second_cpu.normalization().logical_cpu_count(),
+            api.processor_counts[1]
+        );
+        assert!(
+            first.processor_count_reference_before <= api.processor_counts[0]
+                && api.processor_counts[0] <= first.processor_count_reference_after
+        );
+        assert!(
+            second.processor_count_reference_before <= api.processor_counts[1]
+                && api.processor_counts[1] <= second.processor_count_reference_after
+        );
+
+        for (reading, cpu) in [(&first, first_cpu), (&second, second_cpu)] {
+            let reference_before = process_cpu_100ns(reading.cpu_reference_before);
+            let reference_after = process_cpu_100ns(reading.cpu_reference_after);
+            assert!(reference_before <= cpu.value());
+            assert!(cpu.value() <= reference_after);
+            assert!(reading.cpu_reference_before_monotonic_ns <= cpu.monotonic().nanoseconds());
+            assert!(cpu.monotonic().nanoseconds() <= reading.cpu_reference_after_monotonic_ns);
+            let sampled_at = reading
+                .observation
+                .cpu_counter()
+                .sampled_at_unix_ms()
+                .expect("measured CPU counter carries wall-clock sample time");
+            assert!(reading.wall_before_unix_ms <= sampled_at);
+            assert!(sampled_at <= reading.wall_after_unix_ms);
+        }
+
+        let elapsed_ns = second_cpu
+            .monotonic()
+            .nanoseconds()
+            .checked_sub(first_cpu.monotonic().nanoseconds())
+            .filter(|elapsed| *elapsed > 0)
+            .expect("two CPU observations form a positive sampling window");
+        assert!(
+            elapsed_ns <= u64::try_from(SELF_SMOKE_MAX_INTERVAL.as_nanos()).unwrap(),
+            "self-process CPU sampling interval exceeded the bounded 10-second window"
+        );
+        let counter_delta = second_cpu
+            .value()
+            .checked_sub(first_cpu.value())
+            .expect("cumulative self-process CPU counter did not decrease");
+        let expected_cpu_percent = (counter_delta as f64
+            / second_cpu.unit().units_per_second() as f64)
+            / (elapsed_ns as f64 / 1_000_000_000.0)
+            / second_cpu.normalization().logical_cpu_count() as f64
+            * 100.0;
+
+        let mut application = ProcessApplication::new(SelfObservationSequence(VecDeque::from([
+            first.observation.clone(),
+            second.observation.clone(),
+        ])));
+        {
+            let snapshot = application
+                .refresh()
+                .expect("partial single-process baseline applies through the core");
+            assert_eq!(snapshot.sequence(), 1);
+            assert!(!snapshot.is_complete());
+            assert!(snapshot.was_observed(pid));
+            assert_eq!(snapshot.processes().len(), 1);
+            assert_eq!(snapshot.processes()[0].identity(), first_identity);
+            assert_eq!(
+                snapshot.processes()[0].cpu().status(),
+                Some(MetricStatus::WaitingForSecondSample)
+            );
+        }
+        let (actual_cpu_percent, measured_window, measured_normalization) = {
+            let snapshot = application
+                .refresh()
+                .expect("second partial single-process observation applies through the core");
+            assert_eq!(snapshot.sequence(), 2);
+            assert!(!snapshot.is_complete());
+            assert!(snapshot.was_observed(pid));
+            assert_eq!(snapshot.processes().len(), 1);
+            assert_eq!(snapshot.processes()[0].identity(), second_identity);
+            let measurement = snapshot.processes()[0]
+                .cpu()
+                .value()
+                .expect("same-lifetime CPU counters produce a measured utilization");
+            (
+                measurement.utilization().value(),
+                measurement.window(),
+                measurement.normalization(),
+            )
+        };
+        assert_eq!(actual_cpu_percent, expected_cpu_percent);
+        assert_eq!(measured_window.clock_domain(), clock_domain);
+        assert_eq!(
+            measured_window.start_ns(),
+            first_cpu.monotonic().nanoseconds()
+        );
+        assert_eq!(
+            measured_window.end_ns(),
+            second_cpu.monotonic().nanoseconds()
+        );
+        assert_eq!(measured_normalization, second_cpu.normalization());
+
+        assert_eq!(api.memory_reads.len(), 2);
+        for (reading, observation) in [(&first, &first.observation), (&second, &second.observation)]
+        {
+            let (rss_bytes, rss_sampled_at) = sampled_memory(observation.memory_rss());
+            let (private_commit_bytes, commit_sampled_at) =
+                sampled_memory(observation.memory_private_commit());
+            assert!(rss_bytes > 0, "current test process has nonzero RSS");
+            assert!(
+                private_commit_bytes > 0,
+                "current test process has nonzero Private Commit"
+            );
+            assert_eq!(rss_bytes, reading.adapter_memory.working_set_bytes);
+            assert_eq!(
+                private_commit_bytes,
+                reading.adapter_memory.private_commit_bytes
+            );
+            assert!(reading.memory_reference_before.working_set_bytes > 0);
+            assert!(reading.memory_reference_after.working_set_bytes > 0);
+            assert!(reading.memory_reference_before.private_commit_bytes > 0);
+            assert!(reading.memory_reference_after.private_commit_bytes > 0);
+            assert!(reading.memory_reference_before_unix_ms <= rss_sampled_at);
+            assert!(rss_sampled_at <= reading.memory_reference_after_unix_ms);
+            assert!(reading.memory_reference_before_unix_ms <= commit_sampled_at);
+            assert!(commit_sampled_at <= reading.memory_reference_after_unix_ms);
+            assert_eq!(
+                observation.memory_private_working_set().status(),
+                Some(MetricStatus::Unavailable)
+            );
+            assert!(observation.memory_private_working_set().value().is_none());
+        }
+
+        println!(
+            "PW_NATIVE_ADAPTER_SELF_SMOKE pid={pid} expected_basename={expected_basename} adapter_basename={} creation_filetime_ticks={creation_filetime} cpu_logical_count={} cpu_unit=100ns cpu1_counter={} cpu1_reference_before={} cpu1_reference_after={} cpu1_mono_ns={} cpu1_reference_before_mono_ns={} cpu1_reference_after_mono_ns={} cpu1_logical_count={} cpu1_logical_reference_before={} cpu1_logical_reference_after={} cpu2_counter={} cpu2_reference_before={} cpu2_reference_after={} cpu2_mono_ns={} cpu2_reference_before_mono_ns={} cpu2_reference_after_mono_ns={} cpu2_logical_count={} cpu2_logical_reference_before={} cpu2_logical_reference_after={} cpu_delta_100ns={counter_delta} cpu_window_ns={elapsed_ns} cpu_percent_expected={expected_cpu_percent:.12} cpu_percent_core={actual_cpu_percent:.12} bounded_work_result={workload_result} max_window_ms={} rss1_bytes={} rss1_reference_before={} rss1_reference_before_ms={} rss1_reference_after={} rss1_reference_after_ms={} rss1_sample_ms={} private_commit1_bytes={} private_commit1_reference_before={} private_commit1_reference_after={} private_commit1_sample_ms={} rss2_bytes={} rss2_reference_before={} rss2_reference_before_ms={} rss2_reference_after={} rss2_reference_after_ms={} rss2_sample_ms={} private_commit2_bytes={} private_commit2_reference_before={} private_commit2_reference_after={} private_commit2_sample_ms={} private_working_set=Unavailable partial_rows=1 partial_scan=true enumeration_calls=0",
+            first.observation.name().unwrap(),
+            second_cpu.normalization().logical_cpu_count(),
+            first_cpu.value(),
+            process_cpu_100ns(first.cpu_reference_before),
+            process_cpu_100ns(first.cpu_reference_after),
+            first_cpu.monotonic().nanoseconds(),
+            first.cpu_reference_before_monotonic_ns,
+            first.cpu_reference_after_monotonic_ns,
+            api.processor_counts[0],
+            first.processor_count_reference_before,
+            first.processor_count_reference_after,
+            second_cpu.value(),
+            process_cpu_100ns(second.cpu_reference_before),
+            process_cpu_100ns(second.cpu_reference_after),
+            second_cpu.monotonic().nanoseconds(),
+            second.cpu_reference_before_monotonic_ns,
+            second.cpu_reference_after_monotonic_ns,
+            api.processor_counts[1],
+            second.processor_count_reference_before,
+            second.processor_count_reference_after,
+            SELF_SMOKE_MAX_INTERVAL.as_millis(),
+            first.observation.memory_rss().value().unwrap().value(),
+            first.memory_reference_before.working_set_bytes,
+            first.memory_reference_before_unix_ms,
+            first.memory_reference_after.working_set_bytes,
+            first.memory_reference_after_unix_ms,
+            first.observation.memory_rss().sampled_at_unix_ms().unwrap(),
+            first
+                .observation
+                .memory_private_commit()
+                .value()
+                .unwrap()
+                .value(),
+            first.memory_reference_before.private_commit_bytes,
+            first.memory_reference_after.private_commit_bytes,
+            first
+                .observation
+                .memory_private_commit()
+                .sampled_at_unix_ms()
+                .unwrap(),
+            second.observation.memory_rss().value().unwrap().value(),
+            second.memory_reference_before.working_set_bytes,
+            second.memory_reference_before_unix_ms,
+            second.memory_reference_after.working_set_bytes,
+            second.memory_reference_after_unix_ms,
+            second
+                .observation
+                .memory_rss()
+                .sampled_at_unix_ms()
+                .unwrap(),
+            second
+                .observation
+                .memory_private_commit()
+                .value()
+                .unwrap()
+                .value(),
+            second.memory_reference_before.private_commit_bytes,
+            second.memory_reference_after.private_commit_bytes,
+            second
+                .observation
+                .memory_private_commit()
+                .sampled_at_unix_ms()
+                .unwrap(),
+        );
     }
 }
