@@ -2255,6 +2255,7 @@ name = "procorbit-desktop-fixture"
 version = "0.1.0"
 dependencies = [
  "procorbit-core",
+ "procorbit-windows-source",
  "serde",
  "serde_json",
  "tauri",

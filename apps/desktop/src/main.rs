@@ -2,6 +2,7 @@ mod commands;
 mod fixture;
 mod isolation;
 mod navigation;
+mod source;
 
 #[cfg(not(test))]
 use std::sync::Mutex;

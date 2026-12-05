@@ -308,7 +308,7 @@ impl ProcessSource for FixtureProcessSource {
 pub(crate) type FixtureMonitor = ProcessApplication<FixtureProcessSource>;
 
 pub(crate) fn initialized_monitor() -> Result<FixtureMonitor, String> {
-    let mut monitor = ProcessApplication::new(FixtureProcessSource::new());
+    let mut monitor = crate::source::application_for(FixtureProcessSource::new());
     monitor.refresh().map_err(|error| error.to_string())?;
     monitor.refresh().map_err(|error| error.to_string())?;
     Ok(monitor)
