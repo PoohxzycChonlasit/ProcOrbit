@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -14,10 +16,18 @@ import {
   assertManifestUnchanged,
   assertSafeManifestEntry,
   assertSafeTauriBuildEnvironment,
+  assertCaseInsensitiveUniquePaths,
+  assertCandidateManifestUnchanged,
   assertNoCargoConfigFiles,
   collectFileManifest,
+  collectSourceManifest,
+  createCandidateManifest,
   effectiveTauriConfig,
   planTauriIsolatedBuild,
+  assertPostBuildSnapshot,
+  ensureRegularDirectoryChain,
+  verifyCandidateManifest,
+  writeCandidateManifestFile,
 } from "../scripts/tauri-isolated-build.mjs";
 
 const projectRoot = process.cwd();
@@ -34,6 +44,30 @@ function temporaryWorkspace(t) {
   writeFileSync(join(uiRoot, existingExport, "index.html"), "<html>synthetic fixture</html>");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return { root, uiRoot, profile: join(root, "profile"), exportPath: join(uiRoot, existingExport) };
+}
+
+function temporaryGitWorkspace(t) {
+  const root = mkdtempSync(join(tmpdir(), "procorbit-reviewed-candidate-"));
+  const write = (path, contents) => {
+    const fullPath = join(root, path);
+    mkdirSync(resolve(fullPath, ".."), { recursive: true });
+    writeFileSync(fullPath, contents);
+  };
+  write(".gitignore", "target/\napps/desktop/gen/\napps/desktop/ui/out/\n");
+  write("apps/desktop/src/main.rs", "fn main() { println!(\"base\"); }\n");
+  execFileSync("git", ["init", "--quiet"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["add", "--", ".gitignore", "apps/desktop/src/main.rs"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", [
+    "-c", "user.name=ProcOrbit fixture",
+    "-c", "user.email=procorbit-fixture@example.invalid",
+    "commit", "--quiet", "-m", "candidate test baseline",
+  ], { cwd: root, stdio: "ignore" });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, write };
+}
+
+function sha256(data) {
+  return createHash("sha256").update(data).digest("hex");
 }
 
 test("normal build refuses to recreate the default export without explicit authorization", () => {
@@ -391,4 +425,212 @@ test("isolated Tauri rejects Cargo config files that could redirect build output
     () => assertNoCargoConfigFiles(resolve(second.root, "target", isolatedBuild, "source"), { USERPROFILE: second.profile }),
     /Cargo config/i,
   );
+});
+
+test("reviewed candidate manifest admits an exact tracked modification and unstaged new source file", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  const modified = "fn main() { println!(\"candidate\"); }\n";
+  const added = "pub fn process_source_isolated() {}\n";
+  write("apps/desktop/src/main.rs", modified);
+  write("apps/desktop/src/source.rs", added);
+
+  const candidate = createCandidateManifest(root);
+  const source = collectSourceManifest(root, candidate);
+
+  assert.equal(candidate.baseRevision, execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim());
+  assert.deepEqual(candidate.changes.map(({ path, type }) => ({ path, type })), [
+    { path: "apps/desktop/src/main.rs", type: "modify" },
+    { path: "apps/desktop/src/source.rs", type: "add" },
+  ]);
+  assert.deepEqual(candidate.changes.map(({ size, sha256 }) => ({ size, sha256 })), [
+    { size: Buffer.byteLength(modified), sha256: sha256(modified) },
+    { size: Buffer.byteLength(added), sha256: sha256(added) },
+  ]);
+  assert.ok(source.files.some((file) => file.path === "apps/desktop/src/source.rs"));
+  assert.equal(candidate.resultingSourceFingerprint.sha256, source.sha256);
+  assert.equal(candidate.resultingSourceFingerprint.fileCount, source.fileCount);
+  assert.equal(candidate.resultingSourceFingerprint.bytes, source.bytes);
+  assert.match(execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }), /\?\? apps\/desktop\/src\/source\.rs/);
+});
+
+test("reviewed candidate manifest rejects tracked or untracked changes made after review", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  write("apps/desktop/src/main.rs", "fn main() { println!(\"reviewed\"); }\n");
+  const trackedCandidate = createCandidateManifest(root);
+  write("apps/desktop/src/main.rs", "fn main() { println!(\"changed after review\"); }\n");
+  assert.throws(() => verifyCandidateManifest(root, trackedCandidate), /exactly match|fingerprint/i);
+
+  const untrackedCandidate = createCandidateManifest(root);
+  write("apps/desktop/src/unreviewed.rs", "pub fn unreviewed() {}\n");
+  assert.throws(() => verifyCandidateManifest(root, untrackedCandidate), /exactly match/i);
+});
+
+test("reviewed candidate manifest rejects missing, unexpected, hash-mismatched, and size-mismatched entries", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  write("apps/desktop/src/main.rs", "fn main() { println!(\"reviewed\"); }\n");
+  write("apps/desktop/src/source.rs", "pub fn source() {}\n");
+  const candidate = createCandidateManifest(root);
+
+  const missing = structuredClone(candidate);
+  missing.changes.pop();
+  assert.throws(() => verifyCandidateManifest(root, missing), /exactly match/i);
+
+  const unexpected = structuredClone(candidate);
+  unexpected.changes.push({ path: "apps/desktop/src/unexpected.rs", type: "add", size: 1, sha256: "a".repeat(64) });
+  unexpected.changes.sort((left, right) => left.path.localeCompare(right.path));
+  assert.throws(() => verifyCandidateManifest(root, unexpected), /exactly match/i);
+
+  const badHash = structuredClone(candidate);
+  badHash.changes[0].sha256 = "b".repeat(64);
+  assert.throws(() => verifyCandidateManifest(root, badHash), /exactly match/i);
+
+  const badSize = structuredClone(candidate);
+  badSize.changes[0].size += 1;
+  assert.throws(() => verifyCandidateManifest(root, badSize), /exactly match/i);
+});
+
+test("reviewed candidate manifest rejects a base revision mismatch, unsafe paths, and unsupported deletions", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  write("apps/desktop/src/main.rs", "fn main() { println!(\"reviewed\"); }\n");
+  const candidate = createCandidateManifest(root);
+
+  const wrongBase = structuredClone(candidate);
+  wrongBase.baseRevision = "0".repeat(40);
+  assert.throws(() => verifyCandidateManifest(root, wrongBase), /base revision mismatch/i);
+
+  const unsafe = structuredClone(candidate);
+  unsafe.changes = [{ path: "../outside.rs", type: "add", size: 1, sha256: "a".repeat(64) }];
+  assert.throws(() => verifyCandidateManifest(root, unsafe), /unsafe repository-relative/i);
+
+  execFileSync("git", ["rm", "--quiet", "-f", "--", "apps/desktop/src/main.rs"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["reset", "--quiet", "HEAD", "--", "apps/desktop/src/main.rs"], { cwd: root, stdio: "ignore" });
+  assert.throws(() => createCandidateManifest(root), /unsupported source change type D/i);
+});
+
+test("reviewed candidate excludes and preserves owner and generated files", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  const ownerText = "owner instructions remain untouched\n";
+  const generatedText = "owner generated fixture data\n";
+  write("apps/desktop/src/source.rs", "pub fn source() {}\n");
+  write("apps/desktop/ui/AGENTS.md", ownerText);
+  write("apps/desktop/gen/owner-sentinel.txt", generatedText);
+  write("apps/desktop/ui/out/owner-sentinel.txt", "preserve output\n");
+
+  const candidate = createCandidateManifest(root);
+  const source = collectSourceManifest(root, candidate);
+  assert.deepEqual(candidate.changes.map(({ path }) => path), ["apps/desktop/src/source.rs"]);
+  assert.equal(source.files.some((file) => file.path.includes("AGENTS.md")), false);
+  assert.equal(source.files.some((file) => file.path.startsWith("apps/desktop/gen/")), false);
+  assert.equal(readFileSync(join(root, "apps/desktop/ui/AGENTS.md"), "utf8"), ownerText);
+  assert.equal(readFileSync(join(root, "apps/desktop/gen/owner-sentinel.txt"), "utf8"), generatedText);
+  assert.equal(readFileSync(join(root, "apps/desktop/ui/out/owner-sentinel.txt"), "utf8"), "preserve output\n");
+});
+
+test("reviewed candidate refuses linked files and case-insensitive source collisions", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  const linked = { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false };
+  assert.throws(() => assertSafeManifestEntry(linked, "apps/desktop/src/linked.rs"), /linked|reparse/i);
+  assert.throws(() => assertCaseInsensitiveUniquePaths([
+    "apps/desktop/src/Process.rs",
+    "apps/desktop/src/process.rs",
+  ]), /case-insensitive/i);
+  write("apps/desktop/src/main.rs", "fn main() {}\n");
+  assert.doesNotThrow(() => createCandidateManifest(root));
+});
+
+test("reviewed candidate exclusions match protected owner and output paths case-insensitively", (t) => {
+  const { root } = temporaryGitWorkspace(t);
+  const baseRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const excluded = [
+    "apps/desktop/ui/agents.md",
+    "APPS/Desktop/UI/AGENTS.MD",
+    "apps/desktop/gen",
+    "APPS/DESKTOP/GEN/schemas/desktop.json",
+    "apps/desktop/ui/out",
+    "Apps/Desktop/UI/OUT/owner.html",
+    "target",
+    "TARGET/cache/old.bin",
+  ];
+  for (const path of excluded) {
+    assert.throws(() => verifyCandidateManifest(root, {
+      schemaVersion: 1,
+      baseRevision,
+      changes: [{ path, type: "add", size: 0, sha256: sha256("") }],
+      resultingSourceFingerprint: { algorithm: "", sha256: "", fileCount: 0, bytes: 0 },
+    }), /unsafe or protected path/i, path);
+  }
+});
+
+test("candidate manifest writer is isolated under target and refuses overwrites", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  mkdirSync(join(root, "target"));
+  write("apps/desktop/src/source.rs", "pub fn source() {}\n");
+  const environment = {
+    PROCORBIT_CANDIDATE_MANIFEST_PATH: "target/procorbit-candidate-manifests/test-candidate.json",
+  };
+  const written = writeCandidateManifestFile(root, environment);
+  const bytes = readFileSync(join(root, written.path));
+  assert.equal(written.sha256, sha256(bytes));
+  assert.equal(JSON.parse(bytes.toString("utf8")).baseRevision, written.manifest.baseRevision);
+  assert.throws(() => writeCandidateManifestFile(root, environment), /already exists/i);
+});
+
+test("candidate manifest writer refuses a target junction before creating anything outside the workspace", (t) => {
+  const { root } = temporaryGitWorkspace(t);
+  const external = mkdtempSync(join(tmpdir(), "procorbit-external-target-"));
+  t.after(() => rmSync(external, { recursive: true, force: true }));
+  symlinkSync(external, join(root, "target"), "junction");
+
+  assert.throws(() => writeCandidateManifestFile(root, {
+    PROCORBIT_CANDIDATE_MANIFEST_PATH: "target/procorbit-candidate-manifests/junction-test.json",
+  }), /linked or non-directory/i);
+  assert.equal(existsSync(join(external, "procorbit-candidate-manifests")), false);
+
+  const snapshotRoot = join(root, "snapshot-root");
+  mkdirSync(snapshotRoot);
+  symlinkSync(external, join(snapshotRoot, "linked"), "junction");
+  assert.throws(() => ensureRegularDirectoryChain(snapshotRoot, "linked/created"), /linked or non-directory/i);
+  assert.equal(existsSync(join(external, "created")), false);
+});
+
+test("build preflight rejects candidate manifest bytes changed after the reviewed digest was pinned", (t) => {
+  const { root, write } = temporaryGitWorkspace(t);
+  mkdirSync(join(root, "target"));
+  write("apps/desktop/src/source.rs", "pub fn source() {}\n");
+  const environment = {
+    PROCORBIT_CANDIDATE_MANIFEST_PATH: "target/procorbit-candidate-manifests/pinned-candidate.json",
+  };
+  const written = writeCandidateManifestFile(root, environment);
+  const reviewed = {
+    ...written,
+    sourceManifest: collectSourceManifest(root, written.manifest),
+  };
+  writeFileSync(join(root, written.path), `${readFileSync(join(root, written.path), "utf8")}\n`);
+
+  assert.throws(() => assertCandidateManifestUnchanged(root, environment, reviewed), /changed after independent review/i);
+});
+
+test("isolated source snapshot detects mutation and unexpected files while allowing observed Tauri outputs", (t) => {
+  const { root } = temporaryGitWorkspace(t);
+  const snapshot = join(root, "snapshot");
+  writeFileSync(join(root, "sentinel"), "unused");
+  mkdirSync(join(snapshot, "apps", "desktop", "ui", existingExport), { recursive: true });
+  mkdirSync(join(snapshot, "apps", "desktop", "src"), { recursive: true });
+  const sourceText = "reviewed source\n";
+  const frontendText = "reviewed frontend\n";
+  writeFileSync(join(snapshot, "apps", "desktop", "src", "main.rs"), sourceText);
+  writeFileSync(join(snapshot, "apps", "desktop", "ui", existingExport, "index.html"), frontendText);
+  const expected = collectFileManifest(snapshot);
+
+  mkdirSync(join(snapshot, "apps", "desktop", "gen", "schemas"), { recursive: true });
+  mkdirSync(join(snapshot, "apps", "desktop", "permissions", "autogenerated"), { recursive: true });
+  writeFileSync(join(snapshot, "apps", "desktop", "gen", "schemas", "desktop-schema.json"), "{}\n");
+  writeFileSync(join(snapshot, "apps", "desktop", "permissions", "autogenerated", "fixture.toml"), "\n");
+  assert.doesNotThrow(() => assertPostBuildSnapshot(snapshot, expected.files));
+
+  writeFileSync(join(snapshot, "apps", "desktop", "src", "main.rs"), "mutated source\n");
+  assert.throws(() => assertPostBuildSnapshot(snapshot, expected.files), /modified/i);
+  writeFileSync(join(snapshot, "apps", "desktop", "src", "main.rs"), sourceText);
+  writeFileSync(join(snapshot, "unexpected.txt"), "not generated\n");
+  assert.throws(() => assertPostBuildSnapshot(snapshot, expected.files), /unexpected/i);
 });

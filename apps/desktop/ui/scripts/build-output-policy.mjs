@@ -165,7 +165,9 @@ const invokedPath = process.argv[1] ? resolve(process.argv[1]) : undefined;
 if (invokedPath === fileURLToPath(import.meta.url)) {
   const arguments_ = process.argv.slice(2);
   const run = arguments_.includes("--run");
-  const modeArguments = arguments_.filter((argument) => argument !== "--run");
+  const writeCandidateManifest = arguments_.includes("--write-candidate-manifest");
+  if (run && writeCandidateManifest) throw new Error("Candidate manifest generation cannot be combined with --run.");
+  const modeArguments = arguments_.filter((argument) => argument !== "--run" && argument !== "--write-candidate-manifest");
   if (modeArguments.length > 1) throw new Error(`Unknown build guard arguments: ${modeArguments.join(" ")}`);
   const argument = modeArguments[0];
   const mode = argument === undefined
@@ -178,16 +180,29 @@ if (invokedPath === fileURLToPath(import.meta.url)) {
           ? "tauri-isolated"
         : undefined;
   if (mode === undefined) throw new Error(`Unknown build guard argument: ${argument}`);
+  if (writeCandidateManifest && mode !== "tauri-isolated") {
+    throw new Error("Candidate manifest generation is available only for the isolated Tauri candidate workflow.");
+  }
   if (mode === "tauri-isolated") {
-    const { inspectTauriBuildPlan, runTauriIsolatedBuild } = await import("./tauri-isolated-build.mjs");
+    const { inspectTauriBuildPlan, runTauriIsolatedBuild, writeCandidateManifestFile } = await import("./tauri-isolated-build.mjs");
     const workspaceRoot = resolve(projectRoot, "../../..");
-    if (run) {
+    if (writeCandidateManifest) {
+      const candidate = writeCandidateManifestFile(workspaceRoot, process.env);
+      process.stdout.write(`Candidate manifest: ${candidate.path}\n`);
+      process.stdout.write(`Candidate manifest SHA-256: ${candidate.sha256}\n`);
+      process.stdout.write(`Base revision: ${candidate.manifest.baseRevision}\n`);
+      process.stdout.write(`Changed paths: ${candidate.manifest.changes.length}\n`);
+      process.stdout.write(`Resulting source fingerprint: ${candidate.manifest.resultingSourceFingerprint.sha256}\n`);
+      process.stdout.write("Manifest generated only; an independent review of this exact digest is required before building.\n");
+    } else if (run) {
       await runTauriIsolatedBuild({ workspaceRoot, environment: process.env });
     } else {
       const plan = inspectTauriBuildPlan({ workspaceRoot, environment: process.env });
       process.stdout.write(`Using existing isolated frontend export: ${plan.frontendExport}\n`);
       process.stdout.write(`Next Build ID: ${plan.expectedBuildId}\n`);
       process.stdout.write(`Frontend manifest SHA-256: ${plan.frontendManifest.sha256}\n`);
+      process.stdout.write(`Candidate manifest SHA-256: ${plan.candidate.sha256}\n`);
+      process.stdout.write(`Candidate base revision: ${plan.candidate.manifest.baseRevision}\n`);
       process.stdout.write(`Source candidate fingerprint SHA-256: ${plan.sourceManifest.sha256}\n`);
       process.stdout.write(`Fresh Tauri build destination: ${plan.buildRoot}\n`);
       process.stdout.write("No output directories were created or replaced.\n");
