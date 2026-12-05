@@ -29,10 +29,11 @@ impl ApplicationIdentity {
     }
 }
 
-/// Confidence carried by explicitly supplied synthetic fixture evidence.
+/// Provenance and confidence of an application identity claim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationIdentityEvidenceKind {
     ExplicitSynthetic,
+    ExplicitOperatingSystem,
     TentativeSynthetic,
 }
 
@@ -98,7 +99,11 @@ pub(crate) fn resolve_application_attribution(
     let mut has_explicit = false;
     for item in evidence {
         candidates.insert(item.application.clone());
-        has_explicit |= item.kind == ApplicationIdentityEvidenceKind::ExplicitSynthetic;
+        has_explicit |= matches!(
+            item.kind,
+            ApplicationIdentityEvidenceKind::ExplicitSynthetic
+                | ApplicationIdentityEvidenceKind::ExplicitOperatingSystem
+        );
     }
 
     if candidates.len() > 1 {
@@ -169,6 +174,61 @@ mod tests {
     }
 
     #[test]
+    fn operating_system_application_identity_is_explicit_for_one_exact_lifetime() {
+        let process = process_identity(4_200, 100);
+        let app = application(
+            "windows:aumid:PackageFamily!Editor",
+            "Windows application (PackageFamily!Editor)",
+        );
+        let evidence = [evidence(
+            process,
+            app.clone(),
+            ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+        )];
+
+        assert_eq!(
+            resolve_application_attribution(process, &evidence),
+            ApplicationAttribution::Attributed(app)
+        );
+        assert_eq!(
+            resolve_application_attribution(process_identity(4_200, 101), &evidence),
+            ApplicationAttribution::Unknown(ApplicationAttributionUnknownReason::StaleEvidence),
+        );
+    }
+
+    #[test]
+    fn same_display_label_does_not_merge_distinct_application_ids() {
+        let first = application("windows:aumid:PackageFamily!Editor", "Fixture Editor");
+        let second = application("windows:aumid:PackageFamily!Worker", "Fixture Editor");
+        let first_process = process_identity(4_200, 100);
+        let second_process = process_identity(4_201, 101);
+
+        let first_attribution = resolve_application_attribution(
+            first_process,
+            &[evidence(
+                first_process,
+                first.clone(),
+                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+            )],
+        );
+        let second_attribution = resolve_application_attribution(
+            second_process,
+            &[evidence(
+                second_process,
+                second.clone(),
+                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+            )],
+        );
+
+        assert_eq!(first_attribution, ApplicationAttribution::Attributed(first));
+        assert_eq!(
+            second_attribution,
+            ApplicationAttribution::Attributed(second)
+        );
+        assert_ne!(first_attribution, second_attribution);
+    }
+
+    #[test]
     fn conflicting_explicit_evidence_is_sorted_and_not_resolved() {
         let process = process_identity(4_200, 100);
         let first = application("fixture.alpha", "Fixture Alpha");
@@ -183,6 +243,36 @@ mod tests {
                 process,
                 first.clone(),
                 ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_application_attribution(process, &evidence),
+            ApplicationAttribution::Conflicting(vec![first, second]),
+        );
+    }
+
+    #[test]
+    fn conflicting_operating_system_application_ids_remain_unresolved() {
+        let process = process_identity(4_200, 100);
+        let first = application(
+            "windows:aumid:Contoso!Editor",
+            "Windows app (Contoso!Editor)",
+        );
+        let second = application(
+            "windows:aumid:Contoso!Worker",
+            "Windows app (Contoso!Worker)",
+        );
+        let evidence = [
+            evidence(
+                process,
+                second.clone(),
+                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+            ),
+            evidence(
+                process,
+                first.clone(),
+                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
             ),
         ];
 

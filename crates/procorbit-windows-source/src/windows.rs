@@ -7,12 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use procorbit_core::{
+    ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
     MetricStatus, MonotonicTimestamp, ProcessIdentity, ProcessObservation, ProcessScan,
     ProcessSource, ScanError,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+    APPMODEL_ERROR_NO_APPLICATION, CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
+};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    APPLICATION_USER_MODEL_ID_MAX_LENGTH, GetApplicationUserModelId,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -89,6 +94,10 @@ trait WindowsApi {
     fn open_process(&mut self, pid: u32) -> Result<Self::Handle, ApiFailure>;
     fn process_times(&mut self, handle: &Self::Handle) -> Result<RawProcessTimes, ApiFailure>;
     fn memory_counters(&mut self, handle: &Self::Handle) -> Result<RawMemoryCounters, ApiFailure>;
+    fn application_user_model_id(
+        &mut self,
+        handle: &Self::Handle,
+    ) -> Result<Option<String>, ApiFailure>;
     fn image_basename(&mut self, handle: &Self::Handle) -> Option<String>;
     fn active_processor_count(&mut self) -> u32;
     fn monotonic_timestamp_ns(&mut self) -> Option<u64>;
@@ -254,6 +263,28 @@ fn observe_process<A: WindowsApi>(
         .map(|_| api.active_processor_count())
         .unwrap_or(0);
     let cpu_wall_time = api.wall_timestamp_unix_ms();
+    let creation_ticks = times
+        .as_ref()
+        .ok()
+        .map(|value| value.creation_filetime_ticks)
+        .filter(|ticks| *ticks != 0);
+    let identity = ProcessIdentity::from_filetime_ticks(pid, creation_ticks);
+    let application_identity_evidence = if identity.is_verified() {
+        api.application_user_model_id(&handle)
+            .ok()
+            .flatten()
+            .and_then(|value| application_identity_from_user_model_id(&value))
+            .map(|application| {
+                vec![ApplicationIdentityEvidence::new(
+                    identity,
+                    application,
+                    ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                )]
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let cpu = cpu_metric(
         times,
         monotonic_ns,
@@ -266,20 +297,10 @@ fn observe_process<A: WindowsApi>(
     let memory_wall_time = api.wall_timestamp_unix_ms();
     let (rss, private_commit) = memory_metrics(memory, memory_wall_time);
     let name = api.image_basename(&handle).filter(|name| is_basename(name));
-    let creation_ticks = times
-        .as_ref()
-        .ok()
-        .map(|value| value.creation_filetime_ticks)
-        .filter(|ticks| *ticks != 0);
-
-    ProcessObservation::new(
-        ProcessIdentity::from_filetime_ticks(pid, creation_ticks),
-        name,
-        cpu,
-        rss,
-    )
-    .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
-    .with_private_commit(private_commit)
+    ProcessObservation::new(identity, name, cpu, rss)
+        .with_application_identity_evidence(application_identity_evidence)
+        .with_private_working_set(Metric::unknown(MetricStatus::Unavailable))
+        .with_private_commit(private_commit)
     // `ProcessObservation::new` intentionally leaves parent evidence unknown.
     // K32EnumProcesses provides no lifetime-safe ancestry evidence.
 }
@@ -392,6 +413,45 @@ fn basename_from_utf16_path(path: &[u16]) -> Option<String> {
         .map_or(0, |index| index + 1);
     let basename = String::from_utf16(&path[start..]).ok()?;
     is_basename(&basename).then_some(basename)
+}
+
+fn application_user_model_id_from_buffer(buffer: &[u16], length: u32) -> Option<String> {
+    let length = usize::try_from(length).ok()?;
+    if length < 2
+        || length > APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize
+        || length > buffer.len()
+        || buffer[length - 1] != 0
+    {
+        return None;
+    }
+    let id = &buffer[..length - 1];
+    if id.contains(&0) {
+        return None;
+    }
+    let id = String::from_utf16(id).ok()?;
+    is_valid_application_user_model_id(&id).then_some(id)
+}
+
+fn is_valid_application_user_model_id(value: &str) -> bool {
+    let Some((package_family, application)) = value.split_once('!') else {
+        return false;
+    };
+    !package_family.is_empty()
+        && !application.is_empty()
+        && !application.contains('!')
+        && !value
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
+}
+
+fn application_identity_from_user_model_id(value: &str) -> Option<ApplicationIdentity> {
+    if !is_valid_application_user_model_id(value) {
+        return None;
+    }
+    ApplicationIdentity::new(
+        format!("windows:aumid:{value}"),
+        format!("Windows application ({value})"),
+    )
 }
 
 struct OwnedProcessHandle(NonNull<std::ffi::c_void>);
@@ -517,6 +577,27 @@ impl WindowsApi for SystemWindowsApi {
         })
     }
 
+    fn application_user_model_id(
+        &mut self,
+        handle: &Self::Handle,
+    ) -> Result<Option<String>, ApiFailure> {
+        let mut buffer = [0_u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize];
+        let mut length = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+        // SAFETY: the fixed UTF-16 buffer has the documented maximum size, the
+        // length pointer is valid, and the process handle remains owned.
+        let code =
+            unsafe { GetApplicationUserModelId(handle.raw(), &mut length, buffer.as_mut_ptr()) };
+        let result = match code {
+            ERROR_SUCCESS => application_user_model_id_from_buffer(&buffer, length)
+                .map(Some)
+                .ok_or_else(ApiFailure::invalid_reading),
+            APPMODEL_ERROR_NO_APPLICATION => Ok(None),
+            code => Err(ApiFailure::from_code(code)),
+        };
+        buffer.fill(0);
+        result
+    }
+
     fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {
         self.image_path_buffer.fill(0);
         let mut length = u32::try_from(self.image_path_buffer.len()).ok()?;
@@ -561,7 +642,9 @@ impl WindowsApi for SystemWindowsApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procorbit_core::ProcessApplication;
+    use procorbit_core::{
+        ApplicationAttribution, ApplicationAttributionUnknownReason, ProcessApplication,
+    };
     use std::collections::{HashMap, VecDeque};
     use std::convert::Infallible;
     use std::ffi::OsStr;
@@ -613,12 +696,14 @@ mod tests {
     struct FakeApi {
         enumeration: VecDeque<EnumerationStep>,
         processes: HashMap<u32, FakeProcess>,
+        application_user_model_ids: HashMap<u32, VecDeque<Result<Option<String>, ApiFailure>>>,
         cpu_counts: VecDeque<u32>,
         monotonic: VecDeque<Option<u64>>,
         wall: VecDeque<Option<u64>>,
         capacities: Vec<usize>,
         opened: Vec<u32>,
         queried_handles: Vec<usize>,
+        application_identity_query_count: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
         next_handle: usize,
     }
@@ -628,12 +713,14 @@ mod tests {
             Self {
                 enumeration: enumeration.into_iter().collect(),
                 processes: HashMap::new(),
+                application_user_model_ids: HashMap::new(),
                 cpu_counts: VecDeque::new(),
                 monotonic: VecDeque::new(),
                 wall: VecDeque::new(),
                 capacities: Vec::new(),
                 opened: Vec::new(),
                 queried_handles: Vec::new(),
+                application_identity_query_count: Arc::new(AtomicUsize::new(0)),
                 drops: Arc::new(AtomicUsize::new(0)),
                 next_handle: 1,
             }
@@ -641,6 +728,20 @@ mod tests {
 
         fn add_process(&mut self, pid: u32, process: FakeProcess) {
             self.processes.insert(pid, process);
+        }
+
+        fn set_application_user_model_ids<I, S>(&mut self, pid: u32, values: I)
+        where
+            I: IntoIterator<Item = Result<Option<S>, ApiFailure>>,
+            S: Into<String>,
+        {
+            self.application_user_model_ids.insert(
+                pid,
+                values
+                    .into_iter()
+                    .map(|value| value.map(|id| id.map(Into::into)))
+                    .collect(),
+            );
         }
 
         fn process_drop_count(&self) -> usize {
@@ -713,6 +814,18 @@ mod tests {
                 .unwrap_or(Err(ApiFailure::invalid_reading()))
         }
 
+        fn application_user_model_id(
+            &mut self,
+            handle: &Self::Handle,
+        ) -> Result<Option<String>, ApiFailure> {
+            self.application_identity_query_count
+                .fetch_add(1, Ordering::SeqCst);
+            self.application_user_model_ids
+                .get_mut(&handle.pid)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Ok(None))
+        }
+
         fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {
             self.queried_handles.push(handle.id);
             self.processes
@@ -767,6 +880,167 @@ mod tests {
             .cpu_counter()
             .value()
             .expect("CPU counter should be measured")
+    }
+
+    #[test]
+    fn application_attribution_uses_aumid_and_replaces_evidence_on_pid_reuse() {
+        const EDITOR_AUMID: &str = "Contoso.Product_1234567890123!Editor";
+        const WORKER_AUMID: &str = "Contoso.Product_1234567890123!Worker";
+
+        let mut editor = FakeProcess::readable(times(100, 10, 20), memory(30, 40), "same.exe");
+        editor.times.push_back(Ok(times(101, 11, 21)));
+        let mut other_editor =
+            FakeProcess::readable(times(200, 10, 20), memory(30, 40), "same.exe");
+        other_editor.times.push_back(Ok(times(200, 11, 21)));
+        let mut editor_helper =
+            FakeProcess::readable(times(300, 10, 20), memory(30, 40), "editor-helper.exe");
+        editor_helper.times.push_back(Ok(times(300, 11, 21)));
+        let mut api = FakeApi::new([
+            EnumerationStep::Pids(vec![42, 43, 44]),
+            EnumerationStep::Pids(vec![42, 43, 44]),
+        ]);
+        api.add_process(42, editor);
+        api.add_process(43, other_editor);
+        api.add_process(44, editor_helper);
+        api.set_application_user_model_ids(42, [Ok(Some(EDITOR_AUMID)), Ok(Some(WORKER_AUMID))]);
+        api.set_application_user_model_ids(43, [Ok(Some(EDITOR_AUMID)), Ok(Some(EDITOR_AUMID))]);
+        api.set_application_user_model_ids(44, [Ok(Some(EDITOR_AUMID)), Ok(Some(EDITOR_AUMID))]);
+
+        let mut application = ProcessApplication::new(FakeAdapterSource(api));
+        let first = application.refresh().unwrap();
+        let first_process = first
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 42)
+            .unwrap();
+        let second_process = first
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 43)
+            .unwrap();
+        let helper_process = first
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 44)
+            .unwrap();
+        let editor_identity = match first_process.application_attribution() {
+            ApplicationAttribution::Attributed(identity) => identity.clone(),
+            other => panic!("expected explicit AUMID evidence, got {other:?}"),
+        };
+        assert_eq!(first_process.name(), Some("same.exe"));
+        assert_eq!(
+            editor_identity.id(),
+            format!("windows:aumid:{EDITOR_AUMID}")
+        );
+        assert_eq!(
+            editor_identity.display_name(),
+            format!("Windows application ({EDITOR_AUMID})"),
+        );
+        assert!(!editor_identity.display_name().contains("same.exe"));
+        assert_eq!(
+            second_process.application_attribution(),
+            &ApplicationAttribution::Attributed(editor_identity.clone()),
+            "same application IDs group across executable instances",
+        );
+        assert_eq!(helper_process.name(), Some("editor-helper.exe"));
+        assert_eq!(
+            helper_process.application_attribution(),
+            second_process.application_attribution(),
+            "one AUMID groups process instances with different executable basenames",
+        );
+
+        let second = application.refresh().unwrap();
+        let replacement = second
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 42)
+            .unwrap();
+        assert_eq!(
+            replacement.identity().started_at_filetime_ticks(),
+            Some(101)
+        );
+        assert_eq!(replacement.name(), Some("same.exe"));
+        let worker_identity = match replacement.application_attribution() {
+            ApplicationAttribution::Attributed(identity) => identity,
+            other => panic!("expected replacement AUMID evidence, got {other:?}"),
+        };
+        assert_eq!(
+            worker_identity.id(),
+            format!("windows:aumid:{WORKER_AUMID}")
+        );
+        assert_ne!(worker_identity, &editor_identity);
+        let remaining_editor = second
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 43)
+            .unwrap();
+        assert_eq!(remaining_editor.name(), Some("same.exe"));
+        let remaining_helper = second
+            .processes()
+            .iter()
+            .find(|process| process.identity().pid() == 44)
+            .unwrap();
+        assert_eq!(remaining_helper.name(), Some("editor-helper.exe"));
+        assert_eq!(
+            remaining_editor.application_attribution(),
+            remaining_helper.application_attribution(),
+            "same AUMID remains grouped across different executable basenames",
+        );
+        assert_ne!(
+            replacement.application_attribution(),
+            remaining_editor.application_attribution(),
+            "same executable basenames remain separate under distinct application IDs",
+        );
+    }
+
+    #[test]
+    fn missing_inaccessible_and_malformed_aumid_evidence_remains_unknown() {
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![42, 43, 44])]);
+        for pid in [42, 43, 44] {
+            api.add_process(
+                pid,
+                FakeProcess::readable(times(u64::from(pid), 10, 20), memory(30, 40), "same.exe"),
+            );
+        }
+        api.set_application_user_model_ids(
+            42,
+            [Err::<Option<&str>, _>(ApiFailure {
+                kind: ApiFailureKind::AccessDenied,
+                code: ERROR_ACCESS_DENIED,
+            })],
+        );
+        api.set_application_user_model_ids(43, [Ok(Some("same.exe"))]);
+        api.set_application_user_model_ids(44, [Ok(None::<&str>)]);
+
+        let mut application = ProcessApplication::new(FakeAdapterSource(api));
+        let snapshot = application.refresh().unwrap();
+        for process in snapshot.processes() {
+            assert_eq!(
+                process.application_attribution(),
+                &ApplicationAttribution::Unknown(
+                    ApplicationAttributionUnknownReason::MissingEvidence,
+                ),
+                "PID {} must not be attributed without a valid direct application ID",
+                process.identity().pid(),
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_creation_time_skips_application_identity_query() {
+        let mut process = FakeProcess::readable(times(0, 10, 20), memory(30, 40), "same.exe");
+        process.times = VecDeque::from([Ok(times(0, 10, 20))]);
+        let mut api = FakeApi::new([EnumerationStep::Pids(vec![42])]);
+        api.add_process(42, process);
+        api.set_application_user_model_ids(42, [Ok(Some("Contoso.Product_1234567890123!Editor"))]);
+        let query_count = Arc::clone(&api.application_identity_query_count);
+
+        let result = scan(&mut api).unwrap();
+        assert_eq!(query_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            result.processes()[0].identity().started_at_filetime_ticks(),
+            None,
+        );
     }
 
     #[test]
@@ -1255,6 +1529,43 @@ mod tests {
     }
 
     #[test]
+    fn application_user_model_id_parser_accepts_only_bounded_well_formed_ids() {
+        let value = "Contoso.Product_1234567890123!Editor";
+        let encoded: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        assert_eq!(
+            application_user_model_id_from_buffer(&encoded, encoded.len() as u32),
+            Some(value.to_owned()),
+        );
+
+        let mut unterminated = encoded.clone();
+        *unterminated.last_mut().unwrap() = u16::from(b'X');
+        assert_eq!(
+            application_user_model_id_from_buffer(&unterminated, unterminated.len() as u32),
+            None,
+        );
+        assert_eq!(application_user_model_id_from_buffer(&[0xD800, 0], 2), None);
+        let path_like: Vec<u16> = "Contoso.Product_1234567890123!C:\\private.exe\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            application_user_model_id_from_buffer(&path_like, path_like.len() as u32),
+            None,
+        );
+        assert_eq!(
+            application_user_model_id_from_buffer(
+                &encoded,
+                APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1
+            ),
+            None,
+        );
+        let embedded_null = [u16::from(b'A'), 0, u16::from(b'!'), u16::from(b'B'), 0];
+        assert_eq!(
+            application_user_model_id_from_buffer(&embedded_null, embedded_null.len() as u32),
+            None,
+        );
+    }
+
+    #[test]
     fn filetime_conversion_preserves_both_words_exactly() {
         let value = FILETIME {
             dwLowDateTime: 0x89ab_cdef,
@@ -1363,6 +1674,13 @@ mod tests {
             let reading = self.inner.memory_counters(handle)?;
             self.memory_reads.push(reading);
             Ok(reading)
+        }
+
+        fn application_user_model_id(
+            &mut self,
+            handle: &Self::Handle,
+        ) -> Result<Option<String>, ApiFailure> {
+            self.inner.application_user_model_id(handle)
         }
 
         fn image_basename(&mut self, handle: &Self::Handle) -> Option<String> {

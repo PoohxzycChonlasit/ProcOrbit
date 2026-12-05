@@ -150,6 +150,12 @@ creation FILETIME and cumulative kernel/user counters through that same handle,
 and closes it through RAII. CPU counters retain 100 ns units, use checked
 addition, and carry a per-process monotonic timestamp and the active logical
 CPU count; the core continues to derive CPU utilization and lifetime baselines.
+When a nonzero creation FILETIME verifies the lifetime, the adapter also reads
+the OS-reported Application User Model ID from that same handle. A validated
+AUMID is namespaced as an application key and bound to the exact process
+identity; a deterministic AUMID-derived label is used because this boundary
+does not look up package manifests or paths for localized names. Missing,
+inaccessible, malformed, or unsupported IDs produce no application claim.
 Metric wall timestamps remain separate and are not replaced by one scan-wide
 sample time. A complete scan means the PID buffer was fully read; sequential
 per-process observations are not an atomic system-wide snapshot.
@@ -176,15 +182,20 @@ tentative attribution, conflicting candidates, or unknown for missing or stale
 evidence or an unverified process lifetime. PID equality cannot verify
 application evidence when creation time is missing or zero. Process names,
 basenames, PIDs, and parent links do not create
-application identity. Only the controlled fixture currently supplies explicit
-or tentative synthetic evidence; the Windows source returns no application
-evidence. IPC preserves those states, and application grouping includes only
-currently observed, explicitly attributed rows. Tentative, conflicting,
-unknown, and retained rows stay outside application groups. Existing display
-name grouping remains a separate convenience view and does not verify an
-application. The current source does not support workspace attribution or
-verified real-world application identity, and collects no command lines,
-environment variables, or retained full executable paths.
+application identity. The controlled fixture supplies explicit or tentative
+synthetic evidence. The Windows source supplies explicit OS-reported AUMID
+evidence only when the API succeeds for a verified lifetime; it does not infer
+membership from executable names or ancestry. AUMID evidence identifies an
+application-model identity but does not establish ownership, trust, or a
+localized display name. The Windows source remains unconnected to desktop
+runtime and fixture IPC. Snapshot IPC preserves existing fixture evidence
+states, and application grouping includes only currently observed, explicitly
+attributed rows. Tentative, conflicting, unknown, and retained rows stay
+outside application groups. Existing display-name grouping remains a separate
+convenience view and does not verify an application. The current source does
+not support workspace attribution or exhaustive real-world application
+identity, and collects no command lines, environment variables, package
+manifests, or retained full executable paths.
 
 Workload roles are a separate Rust-core fact and do not imply an application
 identity or workspace association. `WorkloadRoleEvidence` carries one
