@@ -1942,6 +1942,14 @@ button:disabled {
   margin-bottom: 0;
 }
 
+.telemetry-metrics-disclosure {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
 .process-workspace[data-inspector-open="false"] {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -1950,15 +1958,8 @@ button:disabled {
   .telemetry-metrics {
     display: none;
   }
-}
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+  .telemetry-metrics-disclosure {
+    display: flex;
   }
 }

@@ -239,6 +239,30 @@ export function ProcessExplorer() {
         : "Flat list of all matching snapshot rows.";
   const visibleError = errorMessage(lifecycle.error);
   const browserPreview = isSyntheticBrowserPreviewActive();
+  const coverageItems = snapshotCoverage
+    ? [
+        {
+          label: "CPU",
+          title: "Host-normalized CPU coverage",
+          value: snapshotMetricCoverageText(snapshotCoverage.cpu.validSampleCount, snapshotCoverage.observedRows),
+        },
+        {
+          label: "RSS",
+          title: RSS_MEMORY_LABEL,
+          value: snapshotMetricCoverageText(snapshotCoverage.memoryRss.validSampleCount, snapshotCoverage.observedRows),
+        },
+        {
+          label: "Commit",
+          title: PRIVATE_COMMIT_LABEL,
+          value: snapshotMetricCoverageText(snapshotCoverage.memoryPrivateCommit.validSampleCount, snapshotCoverage.observedRows),
+        },
+        {
+          label: "Private WS",
+          title: PRIVATE_WORKING_SET_LABEL,
+          value: snapshotMetricCoverageText(snapshotCoverage.memoryPrivateWorkingSet.validSampleCount, snapshotCoverage.observedRows),
+        },
+      ]
+    : null;
 
   return (
     <div className="process-explorer-page">
@@ -291,30 +315,30 @@ export function ProcessExplorer() {
           {lifecycle.status === "refreshing" && <span className="snapshot-substatus">Updating…</span>}
         </div>
 
-        {snapshotCoverage && (
+        {coverageItems && (
           <dl className="telemetry-metrics">
-            <div className="telemetry-chip" title="Host-normalized CPU coverage">
-              <dt>CPU</dt>
-              <dd>{snapshotMetricCoverageText(snapshotCoverage.cpu.validSampleCount, snapshotCoverage.observedRows)}</dd>
-            </div>
-            <div className="telemetry-chip" title={RSS_MEMORY_LABEL}>
-              <dt>RSS</dt>
-              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryRss.validSampleCount, snapshotCoverage.observedRows)}</dd>
-            </div>
-            <div className="telemetry-chip" title={PRIVATE_COMMIT_LABEL}>
-              <dt>Commit</dt>
-              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateCommit.validSampleCount, snapshotCoverage.observedRows)}</dd>
-            </div>
-            <div className="telemetry-chip" title={PRIVATE_WORKING_SET_LABEL}>
-              <dt>Private WS</dt>
-              <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateWorkingSet.validSampleCount, snapshotCoverage.observedRows)}</dd>
-            </div>
+            {coverageItems.map((item) => (
+              <div key={item.label} className="telemetry-chip" title={item.title}>
+                <dt>{item.label}</dt>
+                <dd>{item.value}</dd>
+              </div>
+            ))}
           </dl>
         )}
 
         <details className="info-disclosure">
           <summary aria-label="Reading and grouping details">Details</summary>
           <div className="info-disclosure-body">
+            {coverageItems && (
+              <dl className="telemetry-metrics-disclosure" aria-label="Metric coverage">
+                {coverageItems.map((item) => (
+                  <div key={item.label} className="telemetry-chip" title={item.title}>
+                    <dt>{item.label}</dt>
+                    <dd>{item.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
             <p>{SNAPSHOT_COVERAGE_EXPLANATION}</p>
             <p>{activeModeNote}</p>
             <p>

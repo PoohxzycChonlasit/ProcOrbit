@@ -1759,3 +1759,14 @@ test("application attribution IPC validates windowsAumid provenance and conflict
     ],
   }), /unsupported application evidence source/);
 });
+
+test("globals.css keeps one prefers-reduced-motion rule and exposes metric coverage in Details at <=900px", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+  const reducedMotionBlocks = css.match(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/g) ?? [];
+  assert.equal(reducedMotionBlocks.length, 1);
+  assert.match(css, /@media\s*\(\s*max-width\s*:\s*900px\s*\)\s*\{[\s\S]*\.telemetry-metrics\s*\{\s*display:\s*none;\s*\}[\s\S]*\.telemetry-metrics-disclosure\s*\{\s*display:\s*flex;\s*\}/);
+
+  const explorer = readFileSync(new URL("../features/process-explorer/process-explorer.tsx", import.meta.url), "utf8");
+  assert.match(explorer, /className="info-disclosure-body"[\s\S]*className="telemetry-metrics-disclosure"/);
+});
