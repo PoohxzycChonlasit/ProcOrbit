@@ -696,6 +696,23 @@ where
     Ok(SnapshotResponse::from_snapshot(&snapshot))
 }
 
+async fn coordinated_refresh_async<S>(
+    coordinator: &Arc<MonitoringCoordinator<S>>,
+) -> Result<SnapshotResponse, String>
+where
+    S: ProcessSource + Send + 'static,
+    S::Error: std::fmt::Display + Send + 'static,
+{
+    let permit = coordinator
+        .try_begin_refresh()
+        .map_err(|error| error.to_string())?;
+    let snapshot = tauri::async_runtime::spawn_blocking(move || permit.execute())
+        .await
+        .map_err(|_| "process refresh task failed".to_owned())?
+        .map_err(|error| error.to_string())?;
+    Ok(SnapshotResponse::from_snapshot(&snapshot))
+}
+
 #[tauri::command]
 pub(crate) fn get_process_snapshot(
     window: WebviewWindow,
@@ -709,7 +726,7 @@ pub(crate) fn get_process_snapshot(
 }
 
 #[tauri::command]
-pub(crate) fn refresh_process_snapshot(
+pub(crate) async fn refresh_process_snapshot(
     window: WebviewWindow,
     state: State<'_, Arc<FixtureCoordinator>>,
 ) -> Result<SnapshotResponse, String> {
@@ -717,7 +734,7 @@ pub(crate) fn refresh_process_snapshot(
         return Err("fixture refresh is only available to the main window".to_owned());
     }
 
-    coordinated_refresh(state.inner())
+    coordinated_refresh_async(state.inner()).await
 }
 
 #[tauri::command]
@@ -749,9 +766,9 @@ pub(crate) fn get_process_resource_aggregate(
 mod tests {
     use super::{
         ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot,
-        application_attribution_response, coordinated_refresh, coordinated_snapshot, cpu_response,
-        current_snapshot, refresh_snapshot, resource_aggregate_for_snapshot,
-        workload_role_attribution_response,
+        application_attribution_response, coordinated_refresh, coordinated_refresh_async,
+        coordinated_snapshot, cpu_response, current_snapshot, refresh_snapshot,
+        resource_aggregate_for_snapshot, workload_role_attribution_response,
     };
     use crate::fixture::{initialized_coordinator, initialized_monitor};
     use procorbit_core::{
@@ -1449,5 +1466,22 @@ mod tests {
         let after_shutdown =
             serde_json::to_value(coordinated_snapshot(&coordinator).unwrap()).unwrap();
         assert_eq!(after_shutdown["sequence"], 3);
+    }
+
+    #[test]
+    fn async_refresh_dispatches_off_caller_thread_and_preserves_fixture_semantics() {
+        let coordinator = std::sync::Arc::new(
+            initialized_coordinator().expect("fixture coordinator initializes"),
+        );
+        let refreshed = tauri::async_runtime::block_on(coordinated_refresh_async(&coordinator))
+            .expect("async fixture refresh succeeds");
+        let value = serde_json::to_value(refreshed).expect("snapshot serializes");
+        assert_eq!(value["sequence"], 3);
+
+        coordinator.shutdown_and_wait();
+        let err = tauri::async_runtime::block_on(coordinated_refresh_async(&coordinator))
+            .err()
+            .expect("post-shutdown async refresh is rejected before scheduling");
+        assert!(err.contains("shutting down"));
     }
 }

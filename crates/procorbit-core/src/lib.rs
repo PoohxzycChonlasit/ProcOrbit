@@ -19,6 +19,7 @@ pub use application_identity::{
 pub use identity::ProcessIdentity;
 pub use lifecycle::{
     MonitoringCoordinator, MonitoringLifecycleState, MonitoringRefreshError, MonitoringStateError,
+    RefreshPermit,
 };
 pub use metrics::{
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuMeasurement, CpuNormalizationBasis,

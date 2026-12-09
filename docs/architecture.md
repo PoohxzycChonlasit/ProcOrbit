@@ -335,9 +335,18 @@ most one scan in flight (rejecting overlapping refreshes immediately with
 `RefreshInProgress`), keeps `latest_snapshot()` reads independent of slow
 collection via an `RwLock<Option<Arc<ProcessSnapshot>>>`, preserves the latest
 accepted snapshot on failure, and rejects refreshes once shutdown begins.
-Because `ProcessSource::scan` is synchronous and non-cancellable, shutdown does
-not cancel an active scan or guarantee bounded shutdown latency beyond the
-source's scan completion.
+`refresh_process_snapshot` is an async Tauri command that calls
+`MonitoringCoordinator::try_begin_refresh` to admit at most one refresh before
+scheduling synchronous collection on `tauri::async_runtime::spawn_blocking`.
+Overlapping and post-shutdown requests are rejected immediately without queue
+accumulation; dropping `RefreshPermit` on scheduling failure or task panic
+releases admission and unblocks `shutdown_and_wait`. `get_process_snapshot` and
+`get_process_resource_aggregate` continue reading `latest_snapshot()` without
+waiting on collection. Off-thread dispatch does not establish native UI
+responsiveness, mid-scan cancellation, or bounded shutdown latency without
+native runtime evidence. Because `ProcessSource::scan` is synchronous and
+non-cancellable, shutdown does not cancel an active scan or guarantee bounded
+shutdown latency beyond the source's scan completion.
 
 The configured `main` window is not auto-created. Startup validates the
 supplied profile root, rejects relative, traversing, remote, or reparse-point

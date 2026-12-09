@@ -67,15 +67,39 @@ struct InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .control
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.in_flight = false;
-        if guard.lifecycle == MonitoringLifecycleState::ShuttingDown {
-            guard.lifecycle = MonitoringLifecycleState::Stopped;
-        }
-        self.idle.notify_all();
+        release_in_flight(self.control, self.idle);
+    }
+}
+
+fn release_in_flight(control: &Mutex<ControlState>, idle: &Condvar) {
+    let mut guard = control
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.in_flight = false;
+    if guard.lifecycle == MonitoringLifecycleState::ShuttingDown {
+        guard.lifecycle = MonitoringLifecycleState::Stopped;
+    }
+    idle.notify_all();
+}
+
+/// Owned admission lease for one in-flight refresh. Dropping the permit without
+/// calling [`Self::execute`] (for example, on scheduling failure or task panic)
+/// releases admission and notifies any shutdown waiter.
+pub struct RefreshPermit<S> {
+    coordinator: Arc<MonitoringCoordinator<S>>,
+}
+
+impl<S> Drop for RefreshPermit<S> {
+    fn drop(&mut self) {
+        release_in_flight(&self.coordinator.control, &self.coordinator.idle);
+    }
+}
+
+impl<S: ProcessSource> RefreshPermit<S> {
+    /// Executes the admitted synchronous scan and publishes the accepted
+    /// snapshot before releasing the admission lease on drop.
+    pub fn execute(self) -> Result<Arc<ProcessSnapshot>, MonitoringRefreshError<S::Error>> {
+        self.coordinator.execute_admitted()
     }
 }
 
@@ -169,30 +193,22 @@ impl<S> MonitoringCoordinator<S> {
 }
 
 impl<S: ProcessSource> MonitoringCoordinator<S> {
-    /// Executes at most one scan in flight. Overlapping refreshes are rejected
-    /// immediately with [`MonitoringRefreshError::RefreshInProgress`], and
-    /// refreshes requested after shutdown begins are rejected with
-    /// [`MonitoringRefreshError::ShuttingDown`].
-    pub fn refresh(&self) -> Result<Arc<ProcessSnapshot>, MonitoringRefreshError<S::Error>> {
-        {
-            let mut guard = self
-                .control
-                .lock()
-                .map_err(|_| MonitoringRefreshError::LockPoisoned)?;
-            if guard.lifecycle != MonitoringLifecycleState::Running {
-                return Err(MonitoringRefreshError::ShuttingDown);
-            }
-            if guard.in_flight {
-                return Err(MonitoringRefreshError::RefreshInProgress);
-            }
-            guard.in_flight = true;
+    fn acquire_in_flight(&self) -> Result<(), MonitoringRefreshError<S::Error>> {
+        let mut guard = self
+            .control
+            .lock()
+            .map_err(|_| MonitoringRefreshError::LockPoisoned)?;
+        if guard.lifecycle != MonitoringLifecycleState::Running {
+            return Err(MonitoringRefreshError::ShuttingDown);
         }
+        if guard.in_flight {
+            return Err(MonitoringRefreshError::RefreshInProgress);
+        }
+        guard.in_flight = true;
+        Ok(())
+    }
 
-        let _in_flight_guard = InFlightGuard {
-            control: &self.control,
-            idle: &self.idle,
-        };
-
+    fn execute_admitted(&self) -> Result<Arc<ProcessSnapshot>, MonitoringRefreshError<S::Error>> {
         let published = {
             let mut application = self
                 .application
@@ -213,6 +229,32 @@ impl<S: ProcessSource> MonitoringCoordinator<S> {
         }
 
         Ok(published)
+    }
+
+    /// Admits at most one refresh before scheduling off-thread work. Overlapping
+    /// requests are rejected immediately with
+    /// [`MonitoringRefreshError::RefreshInProgress`], and post-shutdown requests
+    /// are rejected with [`MonitoringRefreshError::ShuttingDown`].
+    pub fn try_begin_refresh(
+        self: &Arc<Self>,
+    ) -> Result<RefreshPermit<S>, MonitoringRefreshError<S::Error>> {
+        self.acquire_in_flight()?;
+        Ok(RefreshPermit {
+            coordinator: Arc::clone(self),
+        })
+    }
+
+    /// Executes at most one scan in flight. Overlapping refreshes are rejected
+    /// immediately with [`MonitoringRefreshError::RefreshInProgress`], and
+    /// refreshes requested after shutdown begins are rejected with
+    /// [`MonitoringRefreshError::ShuttingDown`].
+    pub fn refresh(&self) -> Result<Arc<ProcessSnapshot>, MonitoringRefreshError<S::Error>> {
+        self.acquire_in_flight()?;
+        let _in_flight_guard = InFlightGuard {
+            control: &self.control,
+            idle: &self.idle,
+        };
+        self.execute_admitted()
     }
 }
 
@@ -472,5 +514,68 @@ mod tests {
             coordinator.refresh(),
             Err(MonitoringRefreshError::ShuttingDown)
         ));
+    }
+
+    #[test]
+    fn dropped_permit_releases_admission_and_completes_pending_shutdown() {
+        let coordinator = Arc::new(MonitoringCoordinator::new(ProcessApplication::new(
+            BlockingSource {
+                outcomes: VecDeque::from([Ok(sample_scan(1_000, 100))]),
+                on_scan_entered: None,
+                release_scan: None,
+            },
+        )));
+
+        let permit = coordinator
+            .try_begin_refresh()
+            .expect("first admission succeeds");
+        assert!(matches!(
+            coordinator.try_begin_refresh(),
+            Err(MonitoringRefreshError::RefreshInProgress)
+        ));
+        assert_eq!(
+            coordinator.begin_shutdown(),
+            MonitoringLifecycleState::ShuttingDown
+        );
+
+        // Dropping the permit without executing simulates a scheduling failure.
+        drop(permit);
+        assert_eq!(
+            coordinator.lifecycle_state(),
+            MonitoringLifecycleState::Stopped
+        );
+        assert!(matches!(
+            coordinator.try_begin_refresh(),
+            Err(MonitoringRefreshError::ShuttingDown)
+        ));
+    }
+
+    #[test]
+    fn panicking_scan_releases_admission_and_unblocks_shutdown() {
+        struct PanickingSource;
+        impl ProcessSource for PanickingSource {
+            type Error = ControlledError;
+            fn scan(&mut self) -> Result<ProcessScan, Self::Error> {
+                panic!("simulated scan panic");
+            }
+        }
+
+        let coordinator = Arc::new(MonitoringCoordinator::new(ProcessApplication::new(
+            PanickingSource,
+        )));
+        let permit = coordinator.try_begin_refresh().expect("admission succeeds");
+
+        let join = thread::spawn(move || permit.execute()).join();
+        assert!(join.is_err(), "simulated scan panic unwinds worker thread");
+
+        // Admission was released on unwind, so shutdown completes without hanging.
+        assert_eq!(
+            coordinator.shutdown_and_wait(),
+            MonitoringLifecycleState::Stopped
+        );
+        assert!(
+            matches!(coordinator.latest_snapshot(), Ok(None)),
+            "latest_snapshot lock remains unpoisoned"
+        );
     }
 }
