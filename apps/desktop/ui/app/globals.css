@@ -1830,3 +1830,135 @@ button:disabled {
     white-space: normal;
   }
 }
+
+/* Visual-first v0.1 telemetry strip, disclosure, and on-demand inspector layout */
+.telemetry-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.telemetry-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.telemetry-state {
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-rows {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.telemetry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--elevated);
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-chip dt {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.telemetry-chip dd {
+  margin: 0;
+  color: var(--text-content);
+  font-weight: 600;
+}
+
+.info-disclosure {
+  position: relative;
+  margin-left: auto;
+}
+
+.info-disclosure summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.info-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.info-disclosure summary:hover,
+.info-disclosure summary:focus-visible {
+  color: var(--text);
+  border-color: var(--focus);
+  outline: none;
+}
+
+.info-disclosure-body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 68ch;
+}
+
+.info-disclosure-body p {
+  margin: 0 0 6px;
+}
+
+.info-disclosure-body p:last-child {
+  margin-bottom: 0;
+}
+
+.process-workspace[data-inspector-open="false"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 900px) {
+  .telemetry-metrics {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

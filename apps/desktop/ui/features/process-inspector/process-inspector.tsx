@@ -444,12 +444,7 @@ export function ProcessInspector({
   }, [process, snapshotSequence]);
 
   if (process === null) {
-    return (
-      <aside className="inspector-panel inspector-empty" aria-label="Process inspector">
-        <h2>Process inspector</h2>
-        <p>Select a process to inspect its identity and resource readings.</p>
-      </aside>
-    );
+    return null;
   }
 
   const identityVerified = hasVerifiedLifetimeIdentity(process);

@@ -42,7 +42,6 @@ export function DesktopShell({ children }: DesktopShellProps) {
             <span>Process Explorer</span>
           </a>
         </nav>
-        <p className="sidebar-footnote">Local fixture · read only</p>
       </aside>
       <main className="workspace-main" id="process-explorer">
         {children}

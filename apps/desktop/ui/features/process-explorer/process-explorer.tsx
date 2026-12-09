@@ -226,10 +226,17 @@ export function ProcessExplorer() {
 
   const busy = lifecycle.status === "loading" || lifecycle.status === "refreshing";
   const snapshotStatus = snapshot
-    ? `${snapshot.complete ? "Complete" : "Partial"} snapshot · ${snapshot.processes.length} process rows · sequence ${snapshot.sequence}`
+    ? `${snapshot.complete ? "Complete" : "Partial"} · #${snapshot.sequence}`
     : lifecycle.status === "loading"
-      ? "Loading the controlled fixture snapshot…"
-      : "Snapshot unavailable";
+      ? "Loading…"
+      : "Unavailable";
+  const activeModeNote = groupByName
+    ? "Groups match displayed names only; they do not confirm process or application identity."
+    : groupByApplication
+      ? "Only explicit current attribution is grouped; tentative, conflicting, unknown, and retained rows stay separate."
+      : hierarchyMode
+        ? "Only exact parent lifetimes observed in this snapshot are nested; candidates and retained rows stay separate."
+        : "Flat list of all matching snapshot rows.";
   const visibleError = errorMessage(lifecycle.error);
   const browserPreview = isSyntheticBrowserPreviewActive();
 
@@ -239,15 +246,14 @@ export function ProcessExplorer() {
         <div className="page-title-block">
           <div className="title-line">
             <h1>Process Explorer</h1>
-              <span className="fixture-badge">
-                {process.env.NODE_ENV === "development"
-                  && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
-                  && browserPreview
-                  ? "Browser preview · synthetic"
-                  : "Synthetic fixture"}
-              </span>
+            <span className="fixture-badge">
+              {process.env.NODE_ENV === "development"
+                && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
+                && browserPreview
+                ? "Synthetic preview"
+                : "Fixture"}
+            </span>
           </div>
-          <p className="page-subtitle">Local process snapshot · read only</p>
         </div>
         <div className="page-actions">
           <label className="search-control">
@@ -265,54 +271,59 @@ export function ProcessExplorer() {
           </label>
           <Button onClick={() => void loadSnapshot("refresh")} disabled={busy} aria-label="Refresh snapshot">
             <ReloadIcon className="icon-size" />
-            <span>Refresh snapshot</span>
+            <span>Refresh</span>
           </Button>
         </div>
       </header>
 
-      <div className="snapshot-banner" role="status" aria-live="polite">
-        <span className={`snapshot-indicator snapshot-${lifecycle.status}`} aria-hidden="true" />
-        <span>{snapshotStatus}</span>
-        {lifecycle.status === "refreshing" && <span className="snapshot-substatus">Existing snapshot remains visible</span>}
-      </div>
-
       {visibleError && <div className="error-banner" role="alert">{visibleError}</div>}
 
-      {snapshotCoverage && (
-        <section className="snapshot-coverage" aria-labelledby="snapshot-coverage-heading">
-          <div className="snapshot-coverage-summary">
-            <h2 id="snapshot-coverage-heading">Snapshot coverage</h2>
-            <p>
-              {snapshotCoverage.scanComplete ? "Scan complete" : "Partial scan"} · {snapshotCoverage.observedRows} observed · {snapshotCoverage.retainedRows} retained · {snapshotCoverage.totalRows} returned rows
-            </p>
-          </div>
-          <dl className="snapshot-coverage-metrics">
-            <div>
-              <dt>Host-normalized CPU</dt>
+      <section className="telemetry-strip" aria-label="Snapshot status and coverage">
+        <div className="telemetry-status" role="status" aria-live="polite">
+          <span className={`snapshot-indicator snapshot-${lifecycle.status}`} aria-hidden="true" />
+          <span className="telemetry-state">{snapshotStatus}</span>
+          {snapshotCoverage && (
+            <span className="telemetry-rows">
+              {snapshotCoverage.observedRows}/{snapshotCoverage.totalRows} observed
+              {snapshotCoverage.retainedRows > 0 ? ` · ${snapshotCoverage.retainedRows} stale` : ""}
+            </span>
+          )}
+          {lifecycle.status === "refreshing" && <span className="snapshot-substatus">Updating…</span>}
+        </div>
+
+        {snapshotCoverage && (
+          <dl className="telemetry-metrics">
+            <div className="telemetry-chip" title="Host-normalized CPU coverage">
+              <dt>CPU</dt>
               <dd>{snapshotMetricCoverageText(snapshotCoverage.cpu.validSampleCount, snapshotCoverage.observedRows)}</dd>
             </div>
-            <div>
-              <dt>{RSS_MEMORY_LABEL}</dt>
+            <div className="telemetry-chip" title={RSS_MEMORY_LABEL}>
+              <dt>RSS</dt>
               <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryRss.validSampleCount, snapshotCoverage.observedRows)}</dd>
             </div>
-            <div>
-              <dt>{PRIVATE_COMMIT_LABEL}</dt>
+            <div className="telemetry-chip" title={PRIVATE_COMMIT_LABEL}>
+              <dt>Commit</dt>
               <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateCommit.validSampleCount, snapshotCoverage.observedRows)}</dd>
             </div>
-            <div>
-              <dt>{PRIVATE_WORKING_SET_LABEL}</dt>
+            <div className="telemetry-chip" title={PRIVATE_WORKING_SET_LABEL}>
+              <dt>Private WS</dt>
               <dd>{snapshotMetricCoverageText(snapshotCoverage.memoryPrivateWorkingSet.validSampleCount, snapshotCoverage.observedRows)}</dd>
             </div>
           </dl>
-          <p className="snapshot-coverage-note snapshot-coverage-note-wide">
-            {SNAPSHOT_COVERAGE_EXPLANATION}
-          </p>
-          <details className="snapshot-coverage-note-compact">
-            <summary>How to read coverage</summary>
-            <p className="snapshot-coverage-note">{SNAPSHOT_COVERAGE_EXPLANATION}</p>
-          </details>
-        </section>
-      )}
+        )}
+
+        <details className="info-disclosure">
+          <summary aria-label="Reading and grouping details">Details</summary>
+          <div className="info-disclosure-body">
+            <p>{SNAPSHOT_COVERAGE_EXPLANATION}</p>
+            <p>{activeModeNote}</p>
+            <p>
+              Fixture values are synthetic and remain in memory. Unknown readings are not zero.
+              {snapshot && !snapshot.complete ? " Rows not observed during this partial scan are retained and marked stale." : ""}
+            </p>
+          </div>
+        </details>
+      </section>
 
       <div
         className={`process-workspace${compact ? " process-workspace-compact" : ""}`}
@@ -335,7 +346,7 @@ export function ProcessExplorer() {
             <>
               <div className="list-heading">
                 <h2>Processes</h2>
-                <span className="result-count">{visibleProcesses.length} matching of {snapshot.processes.length} snapshot rows</span>
+                <span className="result-count">{visibleProcesses.length}/{snapshot.processes.length}</span>
               </div>
               <div className="process-controls" role="group" aria-label="Process view controls">
                 <div className="process-filters" role="group" aria-label="Process filters">
@@ -404,21 +415,6 @@ export function ProcessExplorer() {
                   >Applications</Button>
                 </div>
               </div>
-              {groupByName && (
-                <p className="grouping-note">
-                  Groups match displayed names only; they do not confirm process or application identity.
-                </p>
-              )}
-              {groupByApplication && (
-                <p className="grouping-note">
-                  Only explicit current attribution is grouped; tentative, conflicting, unknown, and retained rows stay separate.
-                </p>
-              )}
-              {hierarchyMode && (
-                <p className="grouping-note hierarchy-note">
-                  Only exact parent lifetimes observed in this snapshot are nested; candidates and retained rows stay separate.
-                </p>
-              )}
               {visibleProcesses.length === 0 ? (
                 <div className="empty-state empty-filter-state" role="status">
                   <h3>No matching processes</h3>
@@ -459,11 +455,6 @@ export function ProcessExplorer() {
           onClose={dismissInspector}
         />
       </div>
-
-      <footer className="page-footer">
-        <span>Fixture values are synthetic and remain in memory. Unknown readings are not zero.</span>
-        {snapshot && !snapshot.complete && <span>Rows not observed during this partial scan are retained and marked stale.</span>}
-      </footer>
     </div>
   );
 }
