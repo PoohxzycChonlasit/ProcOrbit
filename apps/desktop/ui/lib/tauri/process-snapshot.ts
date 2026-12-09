@@ -109,11 +109,29 @@ export interface ProcessDto {
   readonly memoryPrivateWorkingSet: MetricDto<number>;
 }
 
+export type HostMetricsProvenanceDto = "syntheticFixture" | "windowsSystemApi" | "unavailable";
+
+export interface HostMemoryMetricDto {
+  readonly totalBytes: string | null;
+  readonly availableBytes: string | null;
+  readonly usedBytes: string | null;
+  readonly sampledAtUnixMs: number | null;
+  readonly status: string | null;
+}
+
+export interface HostMetricsDto {
+  readonly provenance: HostMetricsProvenanceDto;
+  readonly processorGroupCount: number | null;
+  readonly cpu: MetricDto<number>;
+  readonly memory: HostMemoryMetricDto;
+}
+
 export interface ProcessSnapshotDto {
   readonly sequence: number;
   readonly sampledAtUnixMs: number;
   readonly complete: boolean;
   readonly processes: readonly ProcessDto[];
+  readonly hostMetrics?: HostMetricsDto;
 }
 
 export interface MetricStatusCountDto {
@@ -634,6 +652,68 @@ function parseProcess(value: unknown): ProcessDto {
   };
 }
 
+function parseHostMemoryMetric(value: unknown): HostMemoryMetricDto {
+  const message = "Snapshot contains invalid host memory metrics.";
+  if (!isRecord(value)) throw new Error(message);
+  const sampledAtUnixMs = numberOrInvalid(value.sampledAtUnixMs);
+  if (value.status === null) {
+    if (sampledAtUnixMs === null || !Number.isSafeInteger(sampledAtUnixMs) || sampledAtUnixMs < 0) {
+      throw new Error(message);
+    }
+    const totalBytes = exactU64String(value.totalBytes, message);
+    const availableBytes = exactU64String(value.availableBytes, message);
+    const usedBytes = exactU64String(value.usedBytes, message);
+    const total = BigInt(totalBytes);
+    const available = BigInt(availableBytes);
+    const used = BigInt(usedBytes);
+    if (total === 0n || available > total || used !== total - available) {
+      throw new Error(message);
+    }
+    return { totalBytes, availableBytes, usedBytes, sampledAtUnixMs, status: null };
+  }
+  if (typeof value.status !== "string" || value.status.length === 0) {
+    throw new Error(message);
+  }
+  if (value.totalBytes !== null || value.availableBytes !== null || value.usedBytes !== null) {
+    throw new Error(message);
+  }
+  return {
+    totalBytes: null,
+    availableBytes: null,
+    usedBytes: null,
+    sampledAtUnixMs,
+    status: value.status,
+  };
+}
+
+function parseHostMetrics(value: unknown): HostMetricsDto {
+  const message = "Snapshot contains invalid host metrics.";
+  if (!isRecord(value)) throw new Error(message);
+  if (value.provenance !== "syntheticFixture"
+    && value.provenance !== "windowsSystemApi"
+    && value.provenance !== "unavailable") {
+    throw new Error(message);
+  }
+  let processorGroupCount: number | null;
+  if (value.processorGroupCount === null) {
+    processorGroupCount = null;
+  } else if (
+    Number.isSafeInteger(value.processorGroupCount)
+    && (value.processorGroupCount as number) >= 1
+    && (value.processorGroupCount as number) <= 65_535
+  ) {
+    processorGroupCount = value.processorGroupCount as number;
+  } else {
+    throw new Error(message);
+  }
+  return {
+    provenance: value.provenance,
+    processorGroupCount,
+    cpu: parseMetric(value.cpu, "cpu"),
+    memory: parseHostMemoryMetric(value.memory),
+  };
+}
+
 export function parseProcessSnapshot(value: unknown): ProcessSnapshotDto {
   if (!isRecord(value) || !Array.isArray(value.processes) || typeof value.complete !== "boolean") {
     throw new Error("Rust returned an invalid process snapshot.");
@@ -644,6 +724,7 @@ export function parseProcessSnapshot(value: unknown): ProcessSnapshotDto {
     sampledAtUnixMs: numberOrInvalid(value.sampledAtUnixMs) ?? Number.NaN,
     complete: value.complete,
     processes: value.processes.map(parseProcess),
+    ...(value.hostMetrics === undefined ? {} : { hostMetrics: parseHostMetrics(value.hostMetrics) }),
   };
 }
 

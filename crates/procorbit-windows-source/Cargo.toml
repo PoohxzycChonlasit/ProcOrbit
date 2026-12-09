@@ -12,5 +12,6 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

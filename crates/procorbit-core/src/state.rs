@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Metric, MetricStatus, ProcessIdentity, ProcessSample, ProcessSnapshot, metrics::CpuBaseline,
-    snapshot::ProcessSnapshotInput,
+    Metric, MetricStatus, ProcessIdentity, ProcessSample, ProcessSnapshot,
+    host_metrics::HostCpuBaseline, metrics::CpuBaseline, snapshot::ProcessSnapshotInput,
 };
 
 /// Why an identity changed while the PID remained the same.
@@ -84,6 +84,7 @@ pub struct ProcessState {
     transitions: Vec<ProcessTransition>,
     partial_misses: BTreeMap<u32, u8>,
     cpu_baselines: BTreeMap<ProcessIdentity, CpuBaseline>,
+    host_cpu_baseline: HostCpuBaseline,
 }
 
 impl ProcessState {
@@ -98,6 +99,7 @@ impl ProcessState {
             transitions: Vec::new(),
             partial_misses: BTreeMap::new(),
             cpu_baselines: BTreeMap::new(),
+            host_cpu_baseline: HostCpuBaseline::new(),
         }
     }
 
@@ -233,12 +235,14 @@ impl ProcessState {
         self.cpu_baselines
             .retain(|identity, _| retained_identities.contains(identity));
         self.transitions.sort_by_key(|transition| transition.pid());
+        let host_metrics = self.host_cpu_baseline.reconcile(scan.host_metrics());
         self.latest = Some(ProcessSnapshot::from_reconciled(
             sequence,
             scan.sampled_at_unix_ms(),
             scan.is_complete(),
             merged.into_values().collect(),
             observed_pids,
+            host_metrics,
         ));
         true
     }

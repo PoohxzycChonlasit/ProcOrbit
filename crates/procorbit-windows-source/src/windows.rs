@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use procorbit_core::{
     ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
-    ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
+    ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, HostCpuCounterSample,
+    HostMemorySample, HostMetricsObservation, HostMetricsProvenance, MemoryBytes, Metric,
     MetricStatus, MonotonicTimestamp, ProcessIdentity, ProcessObservation, ProcessScan,
     ProcessSource, ScanError,
 };
@@ -22,9 +23,10 @@ use windows_sys::Win32::Storage::Packaging::Appx::{
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetProcessTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetActiveProcessorGroupCount, GetProcessTimes,
+    GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 const INITIAL_PID_CAPACITY: usize = 64;
@@ -85,6 +87,19 @@ struct RawMemoryCounters {
     private_commit_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RawSystemTimes {
+    idle_100ns: u64,
+    kernel_100ns: u64,
+    user_100ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RawGlobalMemory {
+    total_phys_bytes: u64,
+    avail_phys_bytes: u64,
+}
+
 /// Narrow OS boundary. Tests provide deterministic values here and never call
 /// `WindowsProcessSource::scan`, so they cannot enumerate the host process list.
 trait WindowsApi {
@@ -100,6 +115,15 @@ trait WindowsApi {
     ) -> Result<Option<String>, ApiFailure>;
     fn image_basename(&mut self, handle: &Self::Handle) -> Option<String>;
     fn active_processor_count(&mut self) -> u32;
+    fn system_times(&mut self) -> Result<RawSystemTimes, ApiFailure> {
+        Err(ApiFailure::invalid_reading())
+    }
+    fn active_processor_group_count(&mut self) -> u16 {
+        1
+    }
+    fn global_memory_status(&mut self) -> Result<RawGlobalMemory, ApiFailure> {
+        Err(ApiFailure::invalid_reading())
+    }
     fn monotonic_timestamp_ns(&mut self) -> Option<u64>;
     fn wall_timestamp_unix_ms(&mut self) -> Option<u64>;
 }
@@ -196,11 +220,57 @@ fn collect_scan<A: WindowsApi>(
         }
     }
 
+    let host_metrics = observe_host_metrics(api, clock_domain);
     let sampled_at_unix_ms = api
         .wall_timestamp_unix_ms()
         .ok_or(WindowsProcessSourceError::WallClockUnavailable)?;
     ProcessScan::new(sampled_at_unix_ms, complete, observations)
+        .map(|scan| scan.with_host_metrics(host_metrics))
         .map_err(WindowsProcessSourceError::InvalidScan)
+}
+
+fn observe_host_metrics<A: WindowsApi>(
+    api: &mut A,
+    clock_domain: ClockDomainId,
+) -> HostMetricsObservation {
+    let cpu_counter = match api.system_times() {
+        Ok(times) => {
+            let cpu_monotonic = api.monotonic_timestamp_ns();
+            let cpu_wall = api.wall_timestamp_unix_ms();
+            let group_count = api.active_processor_group_count();
+            match (cpu_monotonic, cpu_wall) {
+                (Some(monotonic_ns), Some(wall_ms)) => {
+                    match HostCpuCounterSample::new(
+                        times.idle_100ns,
+                        times.kernel_100ns,
+                        times.user_100ns,
+                        MonotonicTimestamp::new(clock_domain, monotonic_ns),
+                        group_count,
+                    ) {
+                        Some(sample) => Metric::measured(sample, wall_ms),
+                        None => Metric::unknown_at(MetricStatus::Unavailable, wall_ms),
+                    }
+                }
+                (_, wall) => unknown_metric(MetricStatus::Unavailable, wall),
+            }
+        }
+        Err(failure) => Metric::unknown(failure.metric_status()),
+    };
+
+    let memory = match api.global_memory_status() {
+        Ok(raw) => match api.wall_timestamp_unix_ms() {
+            Some(wall_ms) => {
+                match HostMemorySample::new(raw.total_phys_bytes, raw.avail_phys_bytes) {
+                    Some(sample) => Metric::measured(sample, wall_ms),
+                    None => Metric::unknown_at(MetricStatus::Unavailable, wall_ms),
+                }
+            }
+            None => Metric::unknown(MetricStatus::Unavailable),
+        },
+        Err(failure) => Metric::unknown(failure.metric_status()),
+    };
+
+    HostMetricsObservation::new(HostMetricsProvenance::WindowsSystemApi, cpu_counter, memory)
 }
 
 fn enumerate_pids<A: WindowsApi>(
@@ -628,6 +698,55 @@ impl WindowsApi for SystemWindowsApi {
         // SAFETY: ALL_PROCESSOR_GROUPS is a documented selector and the call
         // has no pointer arguments or memory-safety preconditions.
         unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+    }
+
+    fn system_times(&mut self) -> Result<RawSystemTimes, ApiFailure> {
+        let mut idle = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: all three FILETIME out-pointers are valid and writable.
+        let succeeded = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if succeeded == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(ApiFailure::from_code(code));
+        }
+        Ok(RawSystemTimes {
+            idle_100ns: filetime_ticks(idle),
+            kernel_100ns: filetime_ticks(kernel),
+            user_100ns: filetime_ticks(user),
+        })
+    }
+
+    fn active_processor_group_count(&mut self) -> u16 {
+        // SAFETY: GetActiveProcessorGroupCount has no pointer arguments or
+        // memory-safety preconditions; returns 0 on failure.
+        unsafe { GetActiveProcessorGroupCount() }
+    }
+
+    fn global_memory_status(&mut self) -> Result<RawGlobalMemory, ApiFailure> {
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = u32::try_from(size_of::<MEMORYSTATUSEX>())
+            .map_err(|_| ApiFailure::invalid_reading())?;
+        // SAFETY: status is zero-initialized with dwLength set to the exact
+        // struct size required by GlobalMemoryStatusEx.
+        let succeeded = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if succeeded == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(ApiFailure::from_code(code));
+        }
+        Ok(RawGlobalMemory {
+            total_phys_bytes: status.ullTotalPhys,
+            avail_phys_bytes: status.ullAvailPhys,
+        })
     }
 
     fn monotonic_timestamp_ns(&mut self) -> Option<u64> {

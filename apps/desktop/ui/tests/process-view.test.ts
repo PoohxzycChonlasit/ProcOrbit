@@ -1770,3 +1770,67 @@ test("globals.css keeps one prefers-reduced-motion rule and exposes metric cover
   const explorer = readFileSync(new URL("../features/process-explorer/process-explorer.tsx", import.meta.url), "utf8");
   assert.match(explorer, /className="info-disclosure-body"[\s\S]*className="telemetry-metrics-disclosure"/);
 });
+
+test("hostMetrics IPC validates measured CPU/memory invariants and rejects inconsistent payloads", () => {
+  const valid = parseProcessSnapshot({
+    sequence: 20,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [],
+    hostMetrics: {
+      provenance: "windowsSystemApi",
+      processorGroupCount: 1,
+      cpu: { value: 25.0, sampledAtUnixMs: 15_000, status: null },
+      memory: {
+        totalBytes: "17179869184",
+        availableBytes: "6442450944",
+        usedBytes: "10737418240",
+        sampledAtUnixMs: 15_000,
+        status: null,
+      },
+    },
+  });
+  assert.equal(valid.hostMetrics?.provenance, "windowsSystemApi");
+  assert.equal(valid.hostMetrics?.cpu.value, 25.0);
+  assert.equal(valid.hostMetrics?.memory.usedBytes, "10737418240");
+
+  // Reject inconsistent usedBytes != totalBytes - availableBytes
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 21,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [],
+    hostMetrics: {
+      provenance: "windowsSystemApi",
+      processorGroupCount: 1,
+      cpu: { value: null, sampledAtUnixMs: 15_000, status: "WaitingForSecondSample" },
+      memory: {
+        totalBytes: "1000",
+        availableBytes: "400",
+        usedBytes: "500",
+        sampledAtUnixMs: 15_000,
+        status: null,
+      },
+    },
+  }), /invalid host memory metrics/);
+
+  // Reject processorGroupCount = 0
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 22,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [],
+    hostMetrics: {
+      provenance: "windowsSystemApi",
+      processorGroupCount: 0,
+      cpu: { value: null, sampledAtUnixMs: null, status: "Unavailable" },
+      memory: {
+        totalBytes: null,
+        availableBytes: null,
+        usedBytes: null,
+        sampledAtUnixMs: null,
+        status: "Unavailable",
+      },
+    },
+  }), /invalid host metrics/);
+});

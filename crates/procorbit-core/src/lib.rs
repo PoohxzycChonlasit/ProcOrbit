@@ -1,5 +1,6 @@
 mod application;
 mod application_identity;
+mod host_metrics;
 mod identity;
 mod lifecycle;
 mod metrics;
@@ -15,6 +16,10 @@ pub use application_identity::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
     ApplicationIdentityEvidenceSource,
+};
+pub use host_metrics::{
+    HostCpuCounterSample, HostMemorySample, HostMetricsObservation, HostMetricsProvenance,
+    HostMetricsSnapshot,
 };
 pub use identity::ProcessIdentity;
 pub use lifecycle::{

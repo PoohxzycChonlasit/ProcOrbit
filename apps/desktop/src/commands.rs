@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use procorbit_core::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
-    ApplicationIdentityEvidenceSource, CpuMeasurement, MemoryBytes, Metric, MetricStatus,
-    MonitoringCoordinator, ParentResolution, PrivateMemoryKind, ProcessApplication,
-    ProcessIdentity, ProcessRelationships, ProcessSnapshot, ProcessSource, WorkloadRole,
-    WorkloadRoleAttribution, WorkloadRoleUnknownReason, WorkspaceAssociation,
+    ApplicationIdentityEvidenceSource, CpuMeasurement, HostMetricsProvenance, HostMetricsSnapshot,
+    MemoryBytes, Metric, MetricStatus, MonitoringCoordinator, ParentResolution, PrivateMemoryKind,
+    ProcessApplication, ProcessIdentity, ProcessRelationships, ProcessSnapshot, ProcessSource,
+    WorkloadRole, WorkloadRoleAttribution, WorkloadRoleUnknownReason, WorkspaceAssociation,
     WorkspaceAssociationUnavailableReason,
 };
 use serde::Serialize;
@@ -15,11 +15,68 @@ use crate::fixture::FixtureCoordinator;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct HostMemoryMetricResponse {
+    total_bytes: Option<String>,
+    available_bytes: Option<String>,
+    used_bytes: Option<String>,
+    sampled_at_unix_ms: Option<u64>,
+    status: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostMetricsResponse {
+    provenance: &'static str,
+    processor_group_count: Option<u16>,
+    cpu: MetricResponse<f64>,
+    memory: HostMemoryMetricResponse,
+}
+
+impl From<&HostMetricsSnapshot> for HostMetricsResponse {
+    fn from(metrics: &HostMetricsSnapshot) -> Self {
+        let provenance = match metrics.provenance() {
+            HostMetricsProvenance::SyntheticFixture => "syntheticFixture",
+            HostMetricsProvenance::WindowsSystemApi => "windowsSystemApi",
+            HostMetricsProvenance::Unavailable => "unavailable",
+        };
+        let cpu = MetricResponse {
+            value: metrics.cpu().value().map(|value| value.value()),
+            sampled_at_unix_ms: metrics.cpu().sampled_at_unix_ms(),
+            status: metrics.cpu().status().map(MetricStatus::label),
+        };
+        let memory = match metrics.memory().value() {
+            Some(sample) => HostMemoryMetricResponse {
+                total_bytes: Some(sample.total_bytes().to_string()),
+                available_bytes: Some(sample.available_bytes().to_string()),
+                used_bytes: Some(sample.used_bytes().to_string()),
+                sampled_at_unix_ms: metrics.memory().sampled_at_unix_ms(),
+                status: None,
+            },
+            None => HostMemoryMetricResponse {
+                total_bytes: None,
+                available_bytes: None,
+                used_bytes: None,
+                sampled_at_unix_ms: metrics.memory().sampled_at_unix_ms(),
+                status: metrics.memory().status().map(MetricStatus::label),
+            },
+        };
+        Self {
+            provenance,
+            processor_group_count: metrics.processor_group_count(),
+            cpu,
+            memory,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SnapshotResponse {
     sequence: u64,
     sampled_at_unix_ms: u64,
     complete: bool,
     processes: Vec<ProcessResponse>,
+    host_metrics: HostMetricsResponse,
 }
 
 #[derive(Serialize)]
@@ -460,6 +517,7 @@ impl SnapshotResponse {
                     )
                 })
                 .collect(),
+            host_metrics: HostMetricsResponse::from(snapshot.host_metrics()),
         }
     }
 }

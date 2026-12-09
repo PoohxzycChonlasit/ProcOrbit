@@ -601,7 +601,14 @@ mod tests {
                 )
             })
             .collect();
-        let snapshot = ProcessSnapshot::from_reconciled(1, 1, true, samples, observed_pids);
+        let snapshot = ProcessSnapshot::from_reconciled(
+            1,
+            1,
+            true,
+            samples,
+            observed_pids,
+            crate::HostMetricsSnapshot::unavailable(),
+        );
         let relationships = ProcessRelationships::new(&snapshot);
         let resolved = snapshot
             .processes()

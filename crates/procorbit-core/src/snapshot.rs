@@ -5,6 +5,7 @@ use std::fmt::{Display, Formatter};
 use crate::application_identity::{
     ApplicationAttribution, ApplicationIdentityEvidence, resolve_application_attribution,
 };
+use crate::host_metrics::{HostMetricsObservation, HostMetricsSnapshot};
 use crate::workload_role::{
     WorkloadRoleAttribution, WorkloadRoleEvidence, resolve_workload_role_attribution,
 };
@@ -239,6 +240,7 @@ pub struct ProcessScan {
     sampled_at_unix_ms: u64,
     complete: bool,
     processes: Vec<ProcessObservation>,
+    host_metrics: HostMetricsObservation,
 }
 
 impl ProcessScan {
@@ -259,7 +261,17 @@ impl ProcessScan {
             sampled_at_unix_ms,
             complete,
             processes,
+            host_metrics: HostMetricsObservation::unavailable(),
         })
+    }
+
+    pub fn with_host_metrics(mut self, host_metrics: HostMetricsObservation) -> Self {
+        self.host_metrics = host_metrics;
+        self
+    }
+
+    pub const fn host_metrics(&self) -> &HostMetricsObservation {
+        &self.host_metrics
     }
 
     pub const fn sampled_at_unix_ms(&self) -> u64 {
@@ -315,6 +327,7 @@ pub struct ProcessSnapshot {
     complete: bool,
     processes: Vec<ProcessSample>,
     observed_pids: BTreeSet<u32>,
+    host_metrics: HostMetricsSnapshot,
 }
 
 impl ProcessSnapshot {
@@ -328,6 +341,7 @@ impl ProcessSnapshot {
         complete: bool,
         processes: Vec<ProcessSample>,
         observed_pids: BTreeSet<u32>,
+        host_metrics: HostMetricsSnapshot,
     ) -> Self {
         Self {
             sequence,
@@ -335,7 +349,12 @@ impl ProcessSnapshot {
             complete,
             processes,
             observed_pids,
+            host_metrics,
         }
+    }
+
+    pub const fn host_metrics(&self) -> &HostMetricsSnapshot {
+        &self.host_metrics
     }
 
     pub const fn sequence(&self) -> u64 {
