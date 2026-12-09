@@ -327,9 +327,17 @@ from being replaced concurrently. The executable does not inspect account
 settings or create the supplied root. It creates and
 owns only `Local\ProcOrbit.RustFixture.Verify.<UUID>.Instance`; it never opens
 the Python production mutex or its show event. A duplicate verification token
-fails before the fixture monitor or Tauri runtime starts. The guard stays on
-the main thread for the full Tauri event loop and releases after
-`App::run_return` returns.
+fails before the fixture monitor or Tauri runtime starts. The guard stays on the main thread for the full Tauri event loop; after
+`App::run_return` returns, the desktop calls `MonitoringCoordinator::shutdown_and_wait`
+to block new refreshes and wait for any single in-flight scan before releasing
+the instance guard. `MonitoringCoordinator<S>` in `procorbit-core` enforces at
+most one scan in flight (rejecting overlapping refreshes immediately with
+`RefreshInProgress`), keeps `latest_snapshot()` reads independent of slow
+collection via an `RwLock<Option<Arc<ProcessSnapshot>>>`, preserves the latest
+accepted snapshot on failure, and rejects refreshes once shutdown begins.
+Because `ProcessSource::scan` is synchronous and non-cancellable, shutdown does
+not cancel an active scan or guarantee bounded shutdown latency beyond the
+source's scan completion.
 
 The configured `main` window is not auto-created. Startup validates the
 supplied profile root, rejects relative, traversing, remote, or reparse-point

@@ -1,16 +1,17 @@
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use procorbit_core::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     ApplicationIdentityEvidenceSource, CpuMeasurement, MemoryBytes, Metric, MetricStatus,
-    ParentResolution, PrivateMemoryKind, ProcessApplication, ProcessIdentity, ProcessRelationships,
-    ProcessSnapshot, ProcessSource, WorkloadRole, WorkloadRoleAttribution,
-    WorkloadRoleUnknownReason, WorkspaceAssociation, WorkspaceAssociationUnavailableReason,
+    MonitoringCoordinator, ParentResolution, PrivateMemoryKind, ProcessApplication,
+    ProcessIdentity, ProcessRelationships, ProcessSnapshot, ProcessSource, WorkloadRole,
+    WorkloadRoleAttribution, WorkloadRoleUnknownReason, WorkspaceAssociation,
+    WorkspaceAssociationUnavailableReason,
 };
 use serde::Serialize;
 use tauri::{State, WebviewWindow};
 
-use crate::fixture::FixtureMonitor;
+use crate::fixture::FixtureCoordinator;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -675,40 +676,54 @@ where
     Ok(SnapshotResponse::from_snapshot(snapshot))
 }
 
+fn coordinated_snapshot<S: ProcessSource>(
+    coordinator: &MonitoringCoordinator<S>,
+) -> Result<SnapshotResponse, String> {
+    let snapshot = coordinator
+        .latest_snapshot()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "fixture snapshot is unavailable".to_owned())?;
+    Ok(SnapshotResponse::from_snapshot(&snapshot))
+}
+
+fn coordinated_refresh<S: ProcessSource>(
+    coordinator: &MonitoringCoordinator<S>,
+) -> Result<SnapshotResponse, String>
+where
+    S::Error: std::fmt::Display,
+{
+    let snapshot = coordinator.refresh().map_err(|error| error.to_string())?;
+    Ok(SnapshotResponse::from_snapshot(&snapshot))
+}
+
 #[tauri::command]
 pub(crate) fn get_process_snapshot(
     window: WebviewWindow,
-    state: State<'_, Mutex<FixtureMonitor>>,
+    state: State<'_, Arc<FixtureCoordinator>>,
 ) -> Result<SnapshotResponse, String> {
     if !allows_fixture_snapshot(window.label()) {
         return Err("fixture snapshot is only available to the main window".to_owned());
     }
 
-    let monitor = state
-        .lock()
-        .map_err(|_| "fixture application state is unavailable".to_owned())?;
-    current_snapshot(&monitor)
+    coordinated_snapshot(state.inner())
 }
 
 #[tauri::command]
 pub(crate) fn refresh_process_snapshot(
     window: WebviewWindow,
-    state: State<'_, Mutex<FixtureMonitor>>,
+    state: State<'_, Arc<FixtureCoordinator>>,
 ) -> Result<SnapshotResponse, String> {
     if !allows_fixture_snapshot(window.label()) {
         return Err("fixture refresh is only available to the main window".to_owned());
     }
 
-    let mut monitor = state
-        .lock()
-        .map_err(|_| "fixture application state is unavailable".to_owned())?;
-    refresh_snapshot(&mut monitor)
+    coordinated_refresh(state.inner())
 }
 
 #[tauri::command]
 pub(crate) fn get_process_resource_aggregate(
     window: WebviewWindow,
-    state: State<'_, Mutex<FixtureMonitor>>,
+    state: State<'_, Arc<FixtureCoordinator>>,
     pid: u32,
     started_at_filetime_ticks: String,
     snapshot_sequence: u64,
@@ -717,24 +732,28 @@ pub(crate) fn get_process_resource_aggregate(
         return Err("resource aggregate is only available to the main window".to_owned());
     }
 
-    let monitor = state
-        .lock()
-        .map_err(|_| "fixture application state is unavailable".to_owned())?;
-    let snapshot = monitor
-        .state()
-        .snapshot()
+    let snapshot = state
+        .inner()
+        .latest_snapshot()
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| "fixture snapshot is unavailable".to_owned())?;
-    resource_aggregate_for_snapshot(snapshot, pid, &started_at_filetime_ticks, snapshot_sequence)
+    resource_aggregate_for_snapshot(
+        &snapshot,
+        pid,
+        &started_at_filetime_ticks,
+        snapshot_sequence,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         ProcessRelationshipResponse, SnapshotResponse, allows_fixture_snapshot,
-        application_attribution_response, cpu_response, current_snapshot, refresh_snapshot,
-        resource_aggregate_for_snapshot, workload_role_attribution_response,
+        application_attribution_response, coordinated_refresh, coordinated_snapshot, cpu_response,
+        current_snapshot, refresh_snapshot, resource_aggregate_for_snapshot,
+        workload_role_attribution_response,
     };
-    use crate::fixture::initialized_monitor;
+    use crate::fixture::{initialized_coordinator, initialized_monitor};
     use procorbit_core::{
         ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
         ApplicationIdentityEvidenceSource, Metric, MetricStatus, ParentResolution, ProcessIdentity,
@@ -1411,5 +1430,24 @@ mod tests {
                 "reason": "rowNotObserved"
             }),
         );
+    }
+
+    #[test]
+    fn fixture_coordinator_preserves_sequencing_and_rejects_post_shutdown_refresh() {
+        let coordinator = initialized_coordinator().expect("fixture coordinator initializes");
+        let initial = serde_json::to_value(coordinated_snapshot(&coordinator).unwrap()).unwrap();
+        assert_eq!(initial["sequence"], 2);
+
+        let refreshed = serde_json::to_value(coordinated_refresh(&coordinator).unwrap()).unwrap();
+        assert_eq!(refreshed["sequence"], 3);
+
+        coordinator.shutdown_and_wait();
+        let err = coordinated_refresh(&coordinator)
+            .err()
+            .expect("refresh after shutdown is rejected");
+        assert!(err.contains("shutting down"));
+        let after_shutdown =
+            serde_json::to_value(coordinated_snapshot(&coordinator).unwrap()).unwrap();
+        assert_eq!(after_shutdown["sequence"], 3);
     }
 }

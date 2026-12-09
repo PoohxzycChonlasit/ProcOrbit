@@ -1,6 +1,7 @@
 mod application;
 mod application_identity;
 mod identity;
+mod lifecycle;
 mod metrics;
 mod relationships;
 mod snapshot;
@@ -16,6 +17,9 @@ pub use application_identity::{
     ApplicationIdentityEvidenceSource,
 };
 pub use identity::ProcessIdentity;
+pub use lifecycle::{
+    MonitoringCoordinator, MonitoringLifecycleState, MonitoringRefreshError, MonitoringStateError,
+};
 pub use metrics::{
     ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuMeasurement, CpuNormalizationBasis,
     CpuPercent, CpuSamplingWindow, MemoryBytes, Metric, MetricStatus, MonotonicTimestamp,

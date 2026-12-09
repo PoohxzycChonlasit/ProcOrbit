@@ -306,12 +306,19 @@ impl ProcessSource for FixtureProcessSource {
 }
 
 pub(crate) type FixtureMonitor = ProcessApplication<FixtureProcessSource>;
+pub(crate) type FixtureCoordinator = procorbit_core::MonitoringCoordinator<FixtureProcessSource>;
 
 pub(crate) fn initialized_monitor() -> Result<FixtureMonitor, String> {
     let mut monitor = crate::source::application_for(FixtureProcessSource::new());
     monitor.refresh().map_err(|error| error.to_string())?;
     monitor.refresh().map_err(|error| error.to_string())?;
     Ok(monitor)
+}
+
+pub(crate) fn initialized_coordinator() -> Result<FixtureCoordinator, String> {
+    Ok(procorbit_core::MonitoringCoordinator::new(
+        initialized_monitor()?,
+    ))
 }
 
 #[cfg(test)]

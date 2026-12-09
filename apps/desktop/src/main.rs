@@ -5,7 +5,7 @@ mod navigation;
 mod source;
 
 #[cfg(not(test))]
-use std::sync::Mutex;
+use std::sync::Arc;
 
 #[cfg(not(test))]
 fn main() {
@@ -16,11 +16,13 @@ fn main() {
         .expect("verification instance namespace must be exclusively owned");
     let data_directory = isolation::prepare_runtime_profile(&profile_root, &verification_id)
         .expect("a fresh isolated WebView data directory must be established");
-    let monitor = fixture::initialized_monitor()
-        .expect("controlled fixture scans must initialize successfully");
+    let coordinator = Arc::new(
+        fixture::initialized_coordinator()
+            .expect("controlled fixture scans must initialize successfully"),
+    );
 
     let app = tauri::Builder::default()
-        .manage(Mutex::new(monitor))
+        .manage(Arc::clone(&coordinator))
         .invoke_handler(tauri::generate_handler![
             commands::get_process_snapshot,
             commands::refresh_process_snapshot,
@@ -41,6 +43,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Tauri fixture application must initialize");
     let exit_code = app.run_return(|_, _| {});
+    coordinator.shutdown_and_wait();
     drop(_instance_guard);
 
     if exit_code != 0 {
