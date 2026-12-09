@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 
 use procorbit_core::{
     ApplicationIdentity, ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
-    ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, MemoryBytes, Metric,
+    ClockDomainId, CpuCounterSample, CpuCounterUnit, CpuNormalizationBasis, HostCpuCounterSample,
+    HostMemorySample, HostMetricsObservation, HostMetricsProvenance, MemoryBytes, Metric,
     MetricStatus, MonotonicTimestamp, ProcessApplication, ProcessIdentity, ProcessObservation,
     ProcessScan, ProcessSource, WorkloadRole, WorkloadRoleEvidence,
 };
@@ -196,6 +197,33 @@ fn retained_observation(sampled_at_unix_ms: u64) -> ProcessObservation {
     .with_private_commit(memory(0, sampled_at_unix_ms))
 }
 
+const FIXTURE_HOST_TOTAL_MEMORY_BYTES: u64 = 17_179_869_184;
+
+fn synthetic_host_metrics(
+    idle_ticks: u64,
+    kernel_ticks: u64,
+    user_ticks: u64,
+    monotonic_ns: u64,
+    sampled_at_unix_ms: u64,
+    available_bytes: u64,
+) -> HostMetricsObservation {
+    let cpu = HostCpuCounterSample::new(
+        idle_ticks,
+        kernel_ticks,
+        user_ticks,
+        MonotonicTimestamp::new(ClockDomainId::new(1), monotonic_ns),
+        1,
+    )
+    .expect("valid synthetic host CPU counter");
+    let mem = HostMemorySample::new(FIXTURE_HOST_TOTAL_MEMORY_BYTES, available_bytes)
+        .expect("valid synthetic host memory");
+    HostMetricsObservation::new(
+        HostMetricsProvenance::SyntheticFixture,
+        Metric::measured(cpu, sampled_at_unix_ms),
+        Metric::measured(mem, sampled_at_unix_ms),
+    )
+}
+
 impl FixtureProcessSource {
     fn new() -> Self {
         let initial = ProcessScan::new(
@@ -215,7 +243,15 @@ impl FixtureProcessSource {
                 retained_observation(10_000),
             ],
         )
-        .expect("fixture PIDs are unique");
+        .expect("fixture PIDs are unique")
+        .with_host_metrics(synthetic_host_metrics(
+            1_000,
+            1_200,
+            100,
+            10_000_000_000,
+            10_000,
+            6_442_450_944,
+        ));
         let partial = ProcessScan::new(
             15_000,
             false,
@@ -232,7 +268,15 @@ impl FixtureProcessSource {
                 orphan_observation(1_750_000_000, 15_000_000_000, 15_000, 1_572_864, 3_145_728),
             ],
         )
-        .expect("fixture PIDs are unique");
+        .expect("fixture PIDs are unique")
+        .with_host_metrics(synthetic_host_metrics(
+            1_700,
+            2_050,
+            250,
+            15_000_000_000,
+            15_000,
+            6_871_947_674,
+        ));
         let complete = ProcessScan::new(
             20_000,
             true,
@@ -250,7 +294,15 @@ impl FixtureProcessSource {
                 retained_observation(20_000),
             ],
         )
-        .expect("fixture PIDs are unique");
+        .expect("fixture PIDs are unique")
+        .with_host_metrics(synthetic_host_metrics(
+            2_350,
+            2_850,
+            450,
+            20_000_000_000,
+            20_000,
+            6_012_954_214,
+        ));
         let next_partial = ProcessScan::new(
             25_000,
             false,
@@ -262,7 +314,15 @@ impl FixtureProcessSource {
                 memory(110_100_480, 25_000),
             )],
         )
-        .expect("fixture PIDs are unique");
+        .expect("fixture PIDs are unique")
+        .with_host_metrics(synthetic_host_metrics(
+            3_350,
+            3_850,
+            450,
+            25_000_000_000,
+            25_000,
+            6_442_450_944,
+        ));
         let recovery = ProcessScan::new(
             30_000,
             true,
@@ -280,7 +340,15 @@ impl FixtureProcessSource {
                 retained_observation(30_000),
             ],
         )
-        .expect("fixture PIDs are unique");
+        .expect("fixture PIDs are unique")
+        .with_host_metrics(synthetic_host_metrics(
+            4_150,
+            4_750,
+            550,
+            30_000_000_000,
+            30_000,
+            7_301_444_403,
+        ));
 
         Self {
             outcomes: VecDeque::from([

@@ -1834,3 +1834,39 @@ test("hostMetrics IPC validates measured CPU/memory invariants and rejects incon
     },
   }), /invalid host metrics/);
 });
+
+test("overview rankTopConsumers and hostMemorySummary enforce eligibility and BigInt safety", async () => {
+  const { rankTopConsumers, hostMemorySummary } = await import("../features/overview/overview-view.ts");
+  const observedHigh = process({ pid: 100, cpu: metric(22.5, 15_000), memoryRss: metric(80_000_000, 15_000) });
+  const observedZero = process({ pid: 101, cpu: metric(0, 15_000), memoryRss: metric(0, 15_000) });
+  const retainedStale = process({ pid: 102, observedInSnapshot: false, cpu: metric(99.0, 15_000) });
+  const futureDated = process({ pid: 103, cpu: metric(88.0, 15_001) });
+  const unavailable = process({ pid: 104, cpu: metric<number>(null, null, "AccessDenied") });
+
+  const ranked = rankTopConsumers(
+    [retainedStale, observedZero, futureDated, unavailable, observedHigh],
+    "cpu",
+    15_000,
+    5,
+  );
+  assert.deepEqual(
+    ranked.map((entry) => [entry.process.pid, entry.value]),
+    [[100, 22.5], [101, 0]],
+  );
+  assert.deepEqual(rankTopConsumers([observedHigh], "cpu", 15_000, 0), []);
+
+  const summary = hostMemorySummary({
+    provenance: "syntheticFixture",
+    processorGroupCount: 1,
+    cpu: { value: 30.0, sampledAtUnixMs: 15_000, status: null },
+    memory: {
+      totalBytes: "17179869184",
+      availableBytes: "6871947674",
+      usedBytes: "10307921510",
+      sampledAtUnixMs: 15_000,
+      status: null,
+    },
+  });
+  assert.equal(summary?.usedPercent, 60.0);
+  assert.equal(hostMemorySummary(undefined), null);
+});

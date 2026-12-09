@@ -236,6 +236,18 @@ const initialSnapshot = {
   sequence: 2,
   sampledAtUnixMs: 15_000,
   complete: false,
+  hostMetrics: {
+    provenance: "syntheticFixture",
+    processorGroupCount: 1,
+    cpu: { value: 30.0, sampledAtUnixMs: 15_000, status: null },
+    memory: {
+      totalBytes: "17179869184",
+      availableBytes: "6871947674",
+      usedBytes: "10307921510",
+      sampledAtUnixMs: 15_000,
+      status: null,
+    },
+  },
   processes: [
     {
       pid: 4_200,
@@ -311,6 +323,18 @@ const completeSnapshot = {
   sequence: 3,
   sampledAtUnixMs: 20_000,
   complete: true,
+  hostMetrics: {
+    provenance: "syntheticFixture",
+    processorGroupCount: 1,
+    cpu: { value: 35.0, sampledAtUnixMs: 20_000, status: null },
+    memory: {
+      totalBytes: "17179869184",
+      availableBytes: "6012954214",
+      usedBytes: "11166914970",
+      sampledAtUnixMs: 20_000,
+      status: null,
+    },
+  },
   processes: [
     {
       pid: 4_200,
@@ -389,6 +413,18 @@ const partialSnapshot = {
   sequence: 4,
   sampledAtUnixMs: 25_000,
   complete: false,
+  hostMetrics: {
+    provenance: "syntheticFixture",
+    processorGroupCount: 1,
+    cpu: { value: 0.0, sampledAtUnixMs: 25_000, status: null },
+    memory: {
+      totalBytes: "17179869184",
+      availableBytes: "6442450944",
+      usedBytes: "10737418240",
+      sampledAtUnixMs: 25_000,
+      status: null,
+    },
+  },
   processes: [
     {
       pid: 4_200,
@@ -461,6 +497,18 @@ const recoveredSnapshot = {
   sequence: 5,
   sampledAtUnixMs: 30_000,
   complete: true,
+  hostMetrics: {
+    provenance: "syntheticFixture",
+    processorGroupCount: 1,
+    cpu: { value: 20.0, sampledAtUnixMs: 30_000, status: null },
+    memory: {
+      totalBytes: "17179869184",
+      availableBytes: "7301444403",
+      usedBytes: "9878424781",
+      sampledAtUnixMs: 30_000,
+      status: null,
+    },
+  },
   processes: [
     {
       pid: 4_200,

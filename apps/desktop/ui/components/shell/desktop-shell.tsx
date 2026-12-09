@@ -4,11 +4,19 @@ import { Button } from "../ui/button";
 import { ChevronIcon, OrbitMark, ProcessIcon } from "../ui/icons";
 import { cn } from "../../lib/cn";
 
+export type DesktopSection = "overview" | "processes";
+
 export interface DesktopShellProps {
+  readonly activeSection?: DesktopSection;
+  readonly onSelectSection?: (section: DesktopSection) => void;
   readonly children: React.ReactNode;
 }
 
-export function DesktopShell({ children }: DesktopShellProps) {
+export function DesktopShell({
+  activeSection = "processes",
+  onSelectSection,
+  children,
+}: DesktopShellProps) {
   const [collapsed, setCollapsed] = React.useState(false);
 
   React.useEffect(() => {
@@ -37,10 +45,28 @@ export function DesktopShell({ children }: DesktopShellProps) {
           <ChevronIcon expanded={collapsed} className="icon-size" />
         </Button>
         <nav aria-label="Primary navigation" className="sidebar-nav">
-          <a className="sidebar-link" href="#process-explorer" aria-current="page" aria-label="Process Explorer" title="Process Explorer">
+          <button
+            type="button"
+            className={cn("sidebar-link", activeSection === "overview" && "sidebar-link-active")}
+            aria-current={activeSection === "overview" ? "page" : undefined}
+            aria-label="Overview"
+            title="Overview"
+            onClick={() => onSelectSection?.("overview")}
+          >
+            <OrbitMark className="icon-size" />
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            className={cn("sidebar-link", activeSection === "processes" && "sidebar-link-active")}
+            aria-current={activeSection === "processes" ? "page" : undefined}
+            aria-label="Processes"
+            title="Processes"
+            onClick={() => onSelectSection?.("processes")}
+          >
             <ProcessIcon className="icon-size" />
-            <span>Process Explorer</span>
-          </a>
+            <span>Processes</span>
+          </button>
         </nav>
       </aside>
       <main className="workspace-main" id="process-explorer">

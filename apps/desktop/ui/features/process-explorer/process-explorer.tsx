@@ -5,6 +5,8 @@ import * as React from "react";
 import { Button } from "../../components/ui/button";
 import { ReloadIcon, SearchIcon } from "../../components/ui/icons";
 import { Input } from "../../components/ui/input";
+import type { DesktopSection } from "../../components/shell/desktop-shell";
+import { OverviewDashboard } from "../overview/overview-dashboard";
 import { ProcessInspector } from "../process-inspector/process-inspector";
 import {
   PRIVATE_COMMIT_LABEL,
@@ -49,7 +51,15 @@ function errorMessage(error: SnapshotLoadError): string | null {
 const SNAPSHOT_COVERAGE_EXPLANATION =
   "Counts include finite observed readings with valid timestamps, including zero. Retained or invalid readings are excluded. Older samples show their age, and partial snapshots may omit processes.";
 
-export function ProcessExplorer() {
+export interface ProcessExplorerProps {
+  readonly activeSection?: DesktopSection;
+  readonly onSelectSection?: (section: DesktopSection) => void;
+}
+
+export function ProcessExplorer({
+  activeSection = "processes",
+  onSelectSection,
+}: ProcessExplorerProps = {}) {
   const [lifecycle, dispatch] = React.useReducer(
     reduceSnapshotLifecycle,
     initialSnapshotLifecycleState,
@@ -156,7 +166,7 @@ export function ProcessExplorer() {
   }, [compact, selectedKey]);
 
   React.useEffect(() => {
-    if (!selectedKey) return;
+    if (activeSection !== "processes" || !selectedKey) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -165,7 +175,7 @@ export function ProcessExplorer() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dismissInspector, selectedKey]);
+  }, [activeSection, dismissInspector, selectedKey]);
 
   const snapshot = lifecycle.snapshot;
   const snapshotCoverage = React.useMemo(
@@ -263,6 +273,31 @@ export function ProcessExplorer() {
         },
       ]
     : null;
+
+  const onInspectFromOverview = (process: ProcessDto) => {
+    updateSelectedKey(processIdentityKey(process, snapshotToken));
+    onSelectSection?.("processes");
+  };
+
+  if (activeSection === "overview") {
+    return (
+      <OverviewDashboard
+        snapshot={snapshot}
+        snapshotCoverage={snapshotCoverage}
+        busy={busy}
+        lifecycleStatus={lifecycle.status}
+        visibleError={visibleError}
+        browserPreview={
+          process.env.NODE_ENV === "development"
+          && process.env.NEXT_PUBLIC_PROCORBIT_BROWSER_PREVIEW === "1"
+          && browserPreview
+        }
+        onRefresh={() => void loadSnapshot("refresh")}
+        onInspectProcess={onInspectFromOverview}
+        onOpenProcesses={() => onSelectSection?.("processes")}
+      />
+    );
+  }
 
   return (
     <div className="process-explorer-page">

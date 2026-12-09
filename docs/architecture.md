@@ -277,7 +277,12 @@ explicit restriction
 [content security policy](https://v2.tauri.app/security/csp/)).
 
 The desktop frontend uses Next.js with React and TypeScript as a static export
-loaded by Tauri 2. It does not require a production Node.js server, SSR, Server
+loaded by Tauri 2. It provides Overview and Processes views sharing one
+snapshot state and manual refresh lifecycle (no duplicate collectors or
+automatic polling). Overview displays host CPU and physical memory bars from
+`hostMetrics` (synthetic in fixture mode) and ranks only eligible observed
+processes, linking selected consumers directly to the existing Process
+Inspector by exact verified lifetime identity. It does not require a production Node.js server, SSR, Server
 Actions, or a separate HTTP backend. Rust remains the authoritative domain
 implementation; the current desktop fixture continues to provide deterministic
 data. Its Windows-source connection is compile-time only: the desktop checks
