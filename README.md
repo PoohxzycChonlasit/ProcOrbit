@@ -1,5 +1,8 @@
 # ProcOrbit
 
+**Current checkpoint:** Python/Qt is the frozen behavioral reference. The Rust/Tauri preview is fixture-based; application identity work is source-level evidence, not acceptance of live process collection, native attribution, or a product release.
+
+
 ## Intelligent Process Monitor & Control
 
 ProcOrbit is an intelligent process monitor and control application. Its goal
