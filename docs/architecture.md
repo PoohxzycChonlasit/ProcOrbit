@@ -136,15 +136,19 @@ RSS, private working set, and private commit are separate optional byte metrics.
 RSS is not summed because shared pages make that sum an invalid estimate of
 unique physical memory. Host-level CPU and physical memory are collected
 independently through `HostMetricsObservation` / `HostMetricsSnapshot` (never
-derived from summed process RSS). On Windows, `procorbit-windows-source` reads
-`GetSystemTimes` (where `kernel` includes `idle`; utilization is derived in
-`procorbit-core` from advancing monotonic counter deltas with `total =
-delta_kernel + delta_user` and `busy = total - delta_idle`, recording
-`GetActiveProcessorGroupCount` to surface multi-group scope) and
-`GlobalMemoryStatusEx` (`used = ullTotalPhys - ullAvailPhys` with
-`ullTotalPhys > 0` and `ullAvailPhys <= ullTotalPhys`). Host CPU and memory
-failures remain independent; desktop IPC exposes `hostMetrics` with exact
-decimal `u64` byte strings while keeping runtime execution fixture-only.
+derived from summed process RSS). On Windows, `procorbit-windows-source` reads `GetSystemTimes` (where `kernel`
+includes `idle`; utilization is derived in `procorbit-core` from advancing
+monotonic counter deltas with `total = delta_kernel + delta_user` and `busy =
+total - delta_idle`) and `GetActiveProcessorGroupCount`. Whole-host CPU
+utilization is emitted only when single-group scope (`processor_group_count ==
+1`) and compatible non-unavailable provenance are established; multi-group
+(`processor_group_count > 1`), unknown scope, or provenance changes fail closed
+or require a fresh compatible baseline (`Unavailable` /
+`WaitingForFreshBaseline`). `GlobalMemoryStatusEx` supplies physical memory
+(`used = ullTotalPhys - ullAvailPhys` with `ullTotalPhys > 0` and
+`ullAvailPhys <= ullTotalPhys`). Host CPU and memory failures remain
+independent; desktop IPC exposes `hostMetrics` with exact decimal `u64` byte
+strings while keeping runtime execution fixture-only.
 Private-memory aggregation reports a known subtotal,
 member coverage, unknown statuses, and the timestamp range of measured
 contributors; unknown values are not treated as zero. The controlled fixture

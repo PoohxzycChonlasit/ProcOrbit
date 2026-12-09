@@ -191,7 +191,7 @@ impl HostMetricsSnapshot {
 /// Stateful host CPU counter baseline owned by [`crate::ProcessState`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HostCpuBaseline {
-    previous: Option<HostCpuCounterSample>,
+    previous: Option<(HostMetricsProvenance, HostCpuCounterSample)>,
 }
 
 fn unknown_metric<T>(status: MetricStatus, sampled_at: Option<u64>) -> Metric<T> {
@@ -213,6 +213,7 @@ impl HostCpuBaseline {
         let memory = observation.memory().clone();
         let sampled_at = observation.cpu_counter().sampled_at_unix_ms();
         let Some(current) = observation.cpu_counter().value().copied() else {
+            self.previous = None;
             let status = observation
                 .cpu_counter()
                 .status()
@@ -226,8 +227,20 @@ impl HostCpuBaseline {
         };
 
         let group_count = Some(current.processor_group_count());
-        let Some(previous) = self.previous else {
-            self.previous = Some(current);
+        if current.processor_group_count() != 1
+            || observation.provenance() == HostMetricsProvenance::Unavailable
+        {
+            self.previous = None;
+            return HostMetricsSnapshot::new(
+                observation.provenance(),
+                group_count,
+                unknown_metric(MetricStatus::Unavailable, sampled_at),
+                memory,
+            );
+        }
+
+        let Some((previous_provenance, previous)) = self.previous else {
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -236,8 +249,20 @@ impl HostCpuBaseline {
             );
         };
 
+        if previous_provenance != observation.provenance()
+            || previous.processor_group_count() != current.processor_group_count()
+        {
+            self.previous = Some((observation.provenance(), current));
+            return HostMetricsSnapshot::new(
+                observation.provenance(),
+                group_count,
+                unknown_metric(MetricStatus::WaitingForFreshBaseline, sampled_at),
+                memory,
+            );
+        }
+
         if current.monotonic().clock_domain() != previous.monotonic().clock_domain() {
-            self.previous = Some(current);
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -261,7 +286,7 @@ impl HostCpuBaseline {
         };
 
         if elapsed_ns > MAX_HOST_CPU_AGE_NS {
-            self.previous = Some(current);
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -275,7 +300,7 @@ impl HostCpuBaseline {
             current.kernel_ticks().checked_sub(previous.kernel_ticks()),
             current.user_ticks().checked_sub(previous.user_ticks()),
         ) else {
-            self.previous = Some(current);
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -285,7 +310,7 @@ impl HostCpuBaseline {
         };
 
         if delta_idle > delta_kernel {
-            self.previous = Some(current);
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -295,7 +320,7 @@ impl HostCpuBaseline {
         }
 
         let Some(total) = delta_kernel.checked_add(delta_user) else {
-            self.previous = Some(current);
+            self.previous = Some((observation.provenance(), current));
             return HostMetricsSnapshot::new(
                 observation.provenance(),
                 group_count,
@@ -304,7 +329,7 @@ impl HostCpuBaseline {
             );
         };
 
-        self.previous = Some(current);
+        self.previous = Some((observation.provenance(), current));
         if total == 0 {
             return HostMetricsSnapshot::new(
                 observation.provenance(),
@@ -366,14 +391,105 @@ mod tests {
         ));
         assert_eq!(second.cpu().value().unwrap().value(), 75.0);
 
-        // delta_idle=100, delta_kernel=100, delta_user=0 => total=100, busy=0 => valid 0.0%
+        // delta_idle=100, delta_kernel=100, delta_user=0 => total=100, busy=0 => valid 0.0% (single-group)
         let third = baseline.reconcile(&HostMetricsObservation::new(
             HostMetricsProvenance::WindowsSystemApi,
-            Metric::measured(sample(250, 450, 150, 3_000_000_000, 2), 12_000),
+            Metric::measured(sample(250, 450, 150, 3_000_000_000, 1), 12_000),
             Metric::measured(mem, 12_000),
         ));
         assert_eq!(third.cpu().value().unwrap().value(), 0.0);
-        assert_eq!(third.processor_group_count(), Some(2));
+        assert_eq!(third.processor_group_count(), Some(1));
+    }
+
+    #[test]
+    fn multi_group_and_unavailable_provenance_fail_closed_and_invalidate_baseline() {
+        let mut baseline = HostCpuBaseline::new();
+        let mem = HostMemorySample::new(16_000, 6_000).unwrap();
+
+        // Seed a valid single-group baseline.
+        let seed = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(100, 200, 100, 1_000_000_000, 1), 10_000),
+            Metric::measured(mem, 10_000),
+        ));
+        assert_eq!(
+            seed.cpu().status(),
+            Some(MetricStatus::WaitingForSecondSample)
+        );
+
+        // Multi-group observation must fail closed and invalidate the prior baseline.
+        let multi = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(150, 350, 150, 2_000_000_000, 2), 11_000),
+            Metric::measured(mem, 11_000),
+        ));
+        assert_eq!(multi.cpu().status(), Some(MetricStatus::Unavailable));
+        assert_eq!(multi.processor_group_count(), Some(2));
+        assert_eq!(multi.memory().value(), Some(&mem));
+
+        // Returning to single-group must require a fresh baseline (WaitingForSecondSample).
+        let fresh_single = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(200, 450, 200, 3_000_000_000, 1), 12_000),
+            Metric::measured(mem, 12_000),
+        ));
+        assert_eq!(
+            fresh_single.cpu().status(),
+            Some(MetricStatus::WaitingForSecondSample)
+        );
+
+        // Unavailable provenance with a single-group counter also fails closed & clears baseline.
+        let unavailable_prov = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::Unavailable,
+            Metric::measured(sample(250, 550, 250, 4_000_000_000, 1), 13_000),
+            Metric::measured(mem, 13_000),
+        ));
+        assert_eq!(
+            unavailable_prov.cpu().status(),
+            Some(MetricStatus::Unavailable)
+        );
+        assert_eq!(unavailable_prov.memory().value(), Some(&mem));
+
+        let after_unavailable = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(300, 650, 300, 5_000_000_000, 1), 14_000),
+            Metric::measured(mem, 14_000),
+        ));
+        assert_eq!(
+            after_unavailable.cpu().status(),
+            Some(MetricStatus::WaitingForSecondSample)
+        );
+    }
+
+    #[test]
+    fn provenance_change_invalidates_baseline_and_requires_compatible_pair() {
+        let mut baseline = HostCpuBaseline::new();
+        let mem = HostMemorySample::new(16_000, 6_000).unwrap();
+
+        baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::SyntheticFixture,
+            Metric::measured(sample(100, 200, 100, 1_000_000_000, 1), 10_000),
+            Metric::measured(mem, 10_000),
+        ));
+
+        // Switching provenance from SyntheticFixture to WindowsSystemApi must not compute a delta.
+        let switched = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(150, 350, 150, 2_000_000_000, 1), 11_000),
+            Metric::measured(mem, 11_000),
+        ));
+        assert_eq!(
+            switched.cpu().status(),
+            Some(MetricStatus::WaitingForFreshBaseline)
+        );
+
+        // Next compatible WindowsSystemApi sample computes a valid delta.
+        let measured = baseline.reconcile(&HostMetricsObservation::new(
+            HostMetricsProvenance::WindowsSystemApi,
+            Metric::measured(sample(200, 500, 200, 3_000_000_000, 1), 12_000),
+            Metric::measured(mem, 12_000),
+        ));
+        assert_eq!(measured.cpu().value().unwrap().value(), 75.0);
     }
 
     #[test]
