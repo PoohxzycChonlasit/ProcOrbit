@@ -8,10 +8,18 @@ import {
   formatCpuPercent,
   formatMemoryBytes,
   getMetricTimestampState,
+  metricStatusText,
+  metricTimestampText,
 } from "../../lib/metric-presentation";
+import { hasVerifiedLifetimeIdentity } from "../../lib/process-presentation";
 import type { ProcessDto, ProcessSnapshotDto } from "../../lib/tauri/process-snapshot";
 import type { summarizeSnapshotCoverage } from "../process-explorer/process-view";
-import { formatHostBytes, hostMemorySummary, rankTopConsumers } from "./overview-view";
+import {
+  formatHostBytes,
+  hostCpuSummary,
+  hostMemorySummary,
+  rankTopConsumersSummary,
+} from "./overview-view";
 
 export interface OverviewDashboardProps {
   readonly snapshot: ProcessSnapshotDto | null;
@@ -47,34 +55,39 @@ export function OverviewDashboard({
   const hostMetrics = snapshot?.hostMetrics;
   const snapshotAt = snapshot?.sampledAtUnixMs ?? Number.NaN;
 
-  const hostCpuValid = React.useMemo(() => {
-    if (!hostMetrics || !snapshot) return null;
-    const cpu = hostMetrics.cpu;
-    if (cpu.status !== null || cpu.value === null || !Number.isFinite(cpu.value)) return null;
-    const ts = getMetricTimestampState(snapshotAt, cpu.sampledAtUnixMs);
-    if (ts.kind !== "same-millisecond" && ts.kind !== "past") return null;
-    return Math.max(0, Math.min(100, cpu.value));
-  }, [hostMetrics, snapshot, snapshotAt]);
+  const hostCpu = React.useMemo(
+    () => (snapshot ? hostCpuSummary(hostMetrics, snapshotAt) : null),
+    [hostMetrics, snapshot, snapshotAt],
+  );
 
   const memorySummary = React.useMemo(() => {
     if (!snapshot) return null;
     const summary = hostMemorySummary(hostMetrics);
     if (!summary) return null;
-    const ts = getMetricTimestampState(snapshotAt, summary.sampledAtUnixMs);
-    if (ts.kind !== "same-millisecond" && ts.kind !== "past") return null;
-    return summary;
+    const timestampState = getMetricTimestampState(snapshotAt, summary.sampledAtUnixMs);
+    if (timestampState.kind !== "same-millisecond" && timestampState.kind !== "past") return null;
+    return { ...summary, timestampState };
   }, [hostMetrics, snapshot, snapshotAt]);
 
-  const topCpu = React.useMemo(
-    () => (snapshot ? rankTopConsumers(snapshot.processes, "cpu", snapshotAt, 5) : []),
+  const topCpuSummary = React.useMemo(
+    () => (snapshot ? rankTopConsumersSummary(snapshot.processes, "cpu", snapshotAt, 5) : { items: [], eligibleCount: 0 }),
     [snapshot, snapshotAt],
   );
-  const topMemory = React.useMemo(
-    () => (snapshot ? rankTopConsumers(snapshot.processes, "memory", snapshotAt, 5) : []),
+  const topMemorySummary = React.useMemo(
+    () => (snapshot ? rankTopConsumersSummary(snapshot.processes, "memory", snapshotAt, 5) : { items: [], eligibleCount: 0 }),
     [snapshot, snapshotAt],
   );
+  const topCpu = topCpuSummary.items;
+  const topMemory = topMemorySummary.items;
   const maxCpu = topCpu[0]?.value ?? 0;
   const maxMemory = topMemory[0]?.value ?? 0;
+
+  const cpuCountLabel = topCpuSummary.eligibleCount > topCpu.length
+    ? `Top ${topCpu.length} of ${topCpuSummary.eligibleCount} eligible`
+    : `${topCpuSummary.eligibleCount} eligible`;
+  const memoryCountLabel = topMemorySummary.eligibleCount > topMemory.length
+    ? `Top ${topMemory.length} of ${topMemorySummary.eligibleCount} eligible`
+    : `${topMemorySummary.eligibleCount} eligible`;
 
   const snapshotStatus = snapshot
     ? `${snapshot.complete ? "Complete" : "Partial"} · #${snapshot.sequence}`
@@ -144,16 +157,21 @@ export function OverviewDashboard({
             </span>
           </div>
           <div className="overview-primary-value">
-            {hostCpuValid !== null
-              ? formatCpuPercent(hostCpuValid)
-              : hostMetrics?.cpu.status ?? "Unavailable"}
+            {hostCpu !== null
+              ? formatCpuPercent(hostCpu.value)
+              : (hostMetrics ? metricStatusText(hostMetrics.cpu) : null) ?? "Unavailable"}
           </div>
           <div className="overview-bar-track" aria-hidden="true">
             <div
               className="overview-bar-fill overview-bar-cpu"
-              style={{ width: `${hostCpuValid ?? 0}%` }}
+              style={{ width: `${hostCpu?.value ?? 0}%` }}
             />
           </div>
+          {hostCpu && (
+            <div className="overview-card-foot">
+              {metricTimestampText(hostCpu.timestampState)}
+            </div>
+          )}
         </section>
 
         <section className="overview-card" aria-label="Host physical memory">
@@ -176,7 +194,7 @@ export function OverviewDashboard({
           </div>
           {memorySummary && (
             <div className="overview-card-foot">
-              Available: {formatHostBytes(memorySummary.availableBytes)}
+              Available: {formatHostBytes(memorySummary.availableBytes)} · {metricTimestampText(memorySummary.timestampState)}
             </div>
           )}
         </section>
@@ -186,33 +204,39 @@ export function OverviewDashboard({
         <section className="overview-card" aria-label="Top CPU consumers">
           <div className="overview-card-header">
             <h2>Top CPU</h2>
-            <span className="overview-card-meta">{topCpu.length} eligible</span>
+            <span className="overview-card-meta">{cpuCountLabel}</span>
           </div>
           {topCpu.length === 0 ? (
             <p className="overview-empty">No eligible CPU readings.</p>
           ) : (
             <ul className="consumer-list">
-              {topCpu.map(({ process, value }) => (
-                <li key={`${process.pid}:${process.startedAtFiletimeTicks ?? "unverified"}`}>
-                  <button
-                    type="button"
-                    className="consumer-row"
-                    onClick={() => onInspectProcess(process)}
-                  >
-                    <span className="consumer-name">
-                      {process.name ?? `PID ${process.pid}`}
-                      <span className="consumer-pid">#{process.pid}</span>
-                    </span>
-                    <span className="consumer-bar-wrap" aria-hidden="true">
-                      <span
-                        className="consumer-bar overview-bar-cpu"
-                        style={{ width: `${maxCpu > 0 ? Math.min(100, (value / maxCpu) * 100) : 0}%` }}
-                      />
-                    </span>
-                    <span className="consumer-value">{formatCpuPercent(value)}</span>
-                  </button>
-                </li>
-              ))}
+              {topCpu.map(({ process, value }) => {
+                const verified = hasVerifiedLifetimeIdentity(process);
+                const label = process.name ?? `PID ${process.pid}`;
+                return (
+                  <li key={`${process.pid}:${process.startedAtFiletimeTicks ?? "unverified"}`}>
+                    <button
+                      type="button"
+                      className="consumer-row"
+                      aria-label={`Inspect ${label} PID ${process.pid} (${verified ? "verified lifetime" : "snapshot-only"})`}
+                      onClick={() => onInspectProcess(process)}
+                    >
+                      <span className="consumer-name">
+                        {label}
+                        <span className="consumer-pid">#{process.pid}</span>
+                        {!verified && <span className="consumer-pid">· snapshot-only</span>}
+                      </span>
+                      <span className="consumer-bar-wrap" aria-hidden="true">
+                        <span
+                          className="consumer-bar overview-bar-cpu"
+                          style={{ width: `${maxCpu > 0 ? Math.min(100, (value / maxCpu) * 100) : 0}%` }}
+                        />
+                      </span>
+                      <span className="consumer-value">{formatCpuPercent(value)}</span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
@@ -220,33 +244,39 @@ export function OverviewDashboard({
         <section className="overview-card" aria-label="Top Memory consumers">
           <div className="overview-card-header">
             <h2>Top Memory (RSS)</h2>
-            <span className="overview-card-meta">{topMemory.length} eligible</span>
+            <span className="overview-card-meta">{memoryCountLabel}</span>
           </div>
           {topMemory.length === 0 ? (
             <p className="overview-empty">No eligible memory readings.</p>
           ) : (
             <ul className="consumer-list">
-              {topMemory.map(({ process, value }) => (
-                <li key={`${process.pid}:${process.startedAtFiletimeTicks ?? "unverified"}`}>
-                  <button
-                    type="button"
-                    className="consumer-row"
-                    onClick={() => onInspectProcess(process)}
-                  >
-                    <span className="consumer-name">
-                      {process.name ?? `PID ${process.pid}`}
-                      <span className="consumer-pid">#{process.pid}</span>
-                    </span>
-                    <span className="consumer-bar-wrap" aria-hidden="true">
-                      <span
-                        className="consumer-bar overview-bar-memory"
-                        style={{ width: `${maxMemory > 0 ? Math.min(100, (value / maxMemory) * 100) : 0}%` }}
-                      />
-                    </span>
-                    <span className="consumer-value">{formatMemoryBytes(value)}</span>
-                  </button>
-                </li>
-              ))}
+              {topMemory.map(({ process, value }) => {
+                const verified = hasVerifiedLifetimeIdentity(process);
+                const label = process.name ?? `PID ${process.pid}`;
+                return (
+                  <li key={`${process.pid}:${process.startedAtFiletimeTicks ?? "unverified"}`}>
+                    <button
+                      type="button"
+                      className="consumer-row"
+                      aria-label={`Inspect ${label} PID ${process.pid} (${verified ? "verified lifetime" : "snapshot-only"})`}
+                      onClick={() => onInspectProcess(process)}
+                    >
+                      <span className="consumer-name">
+                        {label}
+                        <span className="consumer-pid">#{process.pid}</span>
+                        {!verified && <span className="consumer-pid">· snapshot-only</span>}
+                      </span>
+                      <span className="consumer-bar-wrap" aria-hidden="true">
+                        <span
+                          className="consumer-bar overview-bar-memory"
+                          style={{ width: `${maxMemory > 0 ? Math.min(100, (value / maxMemory) * 100) : 0}%` }}
+                        />
+                      </span>
+                      <span className="consumer-value">{formatMemoryBytes(value)}</span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>

@@ -1870,3 +1870,29 @@ test("overview rankTopConsumers and hostMemorySummary enforce eligibility and Bi
   assert.equal(summary?.usedPercent, 60.0);
   assert.equal(hostMemorySummary(undefined), null);
 });
+
+test("hostCpuSummary rejects out-of-range values without clamping and rankTopConsumersSummary reports total eligible", async () => {
+  const { hostCpuSummary, rankTopConsumersSummary } = await import("../features/overview/overview-view.ts");
+  const baseHost = {
+    provenance: "syntheticFixture" as const,
+    processorGroupCount: 1,
+    memory: {
+      totalBytes: null,
+      availableBytes: null,
+      usedBytes: null,
+      sampledAtUnixMs: null,
+      status: "Unavailable",
+    },
+  };
+
+  assert.equal(hostCpuSummary({ ...baseHost, cpu: metric(-0.1, 15_000) }, 15_000), null);
+  assert.equal(hostCpuSummary({ ...baseHost, cpu: metric(100.1, 15_000) }, 15_000), null);
+  assert.equal(hostCpuSummary({ ...baseHost, cpu: metric(0, 15_000) }, 15_000)?.value, 0);
+  assert.equal(hostCpuSummary({ ...baseHost, cpu: metric(100, 15_000) }, 15_000)?.value, 100);
+  assert.equal(hostCpuSummary({ ...baseHost, cpu: metric(25, 15_001) }, 15_000), null);
+
+  const rows = [1, 2, 3, 4, 5, 6].map((i) => process({ pid: 200 + i, cpu: metric(i * 5, 15_000) }));
+  const ranked = rankTopConsumersSummary(rows, "cpu", 15_000, 3);
+  assert.equal(ranked.eligibleCount, 6);
+  assert.equal(ranked.items.length, 3);
+});

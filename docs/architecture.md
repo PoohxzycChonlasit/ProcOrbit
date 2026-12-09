@@ -91,11 +91,12 @@ source crate implements the existing `ProcessSource` boundary and depends on
 the core plus Windows bindings only for Windows builds. The desktop app keeps
 its deterministic fixture source, Tauri command boundary, and presentation.
 On Windows it has a target-specific dependency on the Windows-source crate and
-type-checks that source through the same private `ProcessApplication`
-composition helper used by the fixture. The fixture entrypoint supplies only
+type-checks that source through the same private `ProcessApplication` and
+`MonitoringCoordinator` (`Send + Sync`) composition helpers used by the fixture.
+`activate_runtime_source` fails closed on `WindowsReadOnlyUnauthorized` and is
+unreachable from launch arguments or IPC. The fixture entrypoint supplies only
 `FixtureProcessSource`; managed Tauri state and IPC handlers remain concretely
-fixture-typed. No launch or command constructs or scans
-`WindowsProcessSource`. The frontend owns its filter text and other view-only
+fixture-typed. No launch or command constructs or scans `WindowsProcessSource`. The frontend owns its filter text and other view-only
 state.
 
 The process identity is PID plus optional exact Windows FILETIME creation

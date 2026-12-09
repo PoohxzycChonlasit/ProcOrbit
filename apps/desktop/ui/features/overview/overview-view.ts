@@ -1,10 +1,21 @@
 import { getMetricTimestampState } from "../../lib/metric-presentation.ts";
+import type { MetricTimestampState } from "../../lib/metric-presentation.ts";
 import { compareProcessIdentity } from "../../lib/process-presentation.ts";
 import type { HostMetricsDto, MetricDto, ProcessDto } from "../../lib/tauri/process-snapshot";
 
 export interface RankedConsumer {
   readonly process: ProcessDto;
   readonly value: number;
+}
+
+export interface RankedConsumersSummary {
+  readonly items: readonly RankedConsumer[];
+  readonly eligibleCount: number;
+}
+
+export interface HostCpuSummary {
+  readonly value: number;
+  readonly timestampState: MetricTimestampState;
 }
 
 export interface HostMemorySummary {
@@ -26,13 +37,12 @@ function isEligibleMetric(
   return timestampState.kind === "same-millisecond" || timestampState.kind === "past";
 }
 
-export function rankTopConsumers(
+export function rankTopConsumersSummary(
   processes: readonly ProcessDto[],
   metricKind: "cpu" | "memory",
   snapshotAtUnixMs: number,
   limit = 5,
-): readonly RankedConsumer[] {
-  if (limit <= 0) return [];
+): RankedConsumersSummary {
   const eligible: RankedConsumer[] = [];
   for (const process of processes) {
     if (!process.observedInSnapshot) continue;
@@ -45,7 +55,33 @@ export function rankTopConsumers(
     if (left.process.pid !== right.process.pid) return left.process.pid - right.process.pid;
     return compareProcessIdentity(left.process, right.process);
   });
-  return eligible.slice(0, limit);
+  return {
+    items: limit <= 0 ? [] : eligible.slice(0, limit),
+    eligibleCount: eligible.length,
+  };
+}
+
+export function rankTopConsumers(
+  processes: readonly ProcessDto[],
+  metricKind: "cpu" | "memory",
+  snapshotAtUnixMs: number,
+  limit = 5,
+): readonly RankedConsumer[] {
+  return rankTopConsumersSummary(processes, metricKind, snapshotAtUnixMs, limit).items;
+}
+
+export function hostCpuSummary(
+  hostMetrics: HostMetricsDto | undefined,
+  snapshotAtUnixMs: number,
+): HostCpuSummary | null {
+  if (!hostMetrics) return null;
+  const cpu = hostMetrics.cpu;
+  if (cpu.status !== null || cpu.value === null) return null;
+  if (cpu.precisionIssue || cpu.integrityIssue) return null;
+  if (!Number.isFinite(cpu.value) || cpu.value < 0 || cpu.value > 100) return null;
+  const timestampState = getMetricTimestampState(snapshotAtUnixMs, cpu.sampledAtUnixMs);
+  if (timestampState.kind !== "same-millisecond" && timestampState.kind !== "past") return null;
+  return { value: cpu.value, timestampState };
 }
 
 function parseExactBigInt(value: string | null): bigint | null {
