@@ -2,8 +2,9 @@ use std::sync::Mutex;
 
 use procorbit_core::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
-    CpuMeasurement, MemoryBytes, Metric, MetricStatus, ParentResolution, PrivateMemoryKind,
-    ProcessIdentity, ProcessRelationships, ProcessSnapshot, WorkloadRole, WorkloadRoleAttribution,
+    ApplicationIdentityEvidenceSource, CpuMeasurement, MemoryBytes, Metric, MetricStatus,
+    ParentResolution, PrivateMemoryKind, ProcessApplication, ProcessIdentity, ProcessRelationships,
+    ProcessSnapshot, ProcessSource, WorkloadRole, WorkloadRoleAttribution,
     WorkloadRoleUnknownReason, WorkspaceAssociation, WorkspaceAssociationUnavailableReason,
 };
 use serde::Serialize;
@@ -79,6 +80,15 @@ enum ApplicationAttributionResponse {
     },
 }
 
+fn application_evidence_source_label(
+    evidence_source: ApplicationIdentityEvidenceSource,
+) -> &'static str {
+    match evidence_source {
+        ApplicationIdentityEvidenceSource::SyntheticFixture => "syntheticFixture",
+        ApplicationIdentityEvidenceSource::WindowsAumid => "windowsAumid",
+    }
+}
+
 fn application_attribution_response(
     attribution: &ApplicationAttribution,
     observed_in_snapshot: bool,
@@ -89,15 +99,19 @@ fn application_attribution_response(
         };
     }
     match attribution {
-        ApplicationAttribution::Attributed(identity) => {
-            ApplicationAttributionResponse::Attributed {
-                identity: identity.into(),
-                evidence_source: "syntheticFixture",
-            }
-        }
-        ApplicationAttribution::Tentative(identity) => ApplicationAttributionResponse::Tentative {
+        ApplicationAttribution::Attributed {
+            identity,
+            evidence_source,
+        } => ApplicationAttributionResponse::Attributed {
             identity: identity.into(),
-            evidence_source: "syntheticFixture",
+            evidence_source: application_evidence_source_label(*evidence_source),
+        },
+        ApplicationAttribution::Tentative {
+            identity,
+            evidence_source,
+        } => ApplicationAttributionResponse::Tentative {
+            identity: identity.into(),
+            evidence_source: application_evidence_source_label(*evidence_source),
         },
         ApplicationAttribution::Conflicting(candidates) => {
             ApplicationAttributionResponse::Conflicting {
@@ -110,6 +124,9 @@ fn application_attribution_response(
                 ApplicationAttributionUnknownReason::StaleEvidence => "staleEvidence",
                 ApplicationAttributionUnknownReason::UnverifiedProcessIdentity => {
                     "identityUnverified"
+                }
+                ApplicationAttributionUnknownReason::ConflictingEvidenceSource => {
+                    "conflictingEvidenceSource"
                 }
             },
         },
@@ -638,7 +655,9 @@ fn allows_fixture_snapshot(window_label: &str) -> bool {
     window_label == "main"
 }
 
-fn current_snapshot(monitor: &FixtureMonitor) -> Result<SnapshotResponse, String> {
+fn current_snapshot<S: ProcessSource>(
+    monitor: &ProcessApplication<S>,
+) -> Result<SnapshotResponse, String> {
     let snapshot = monitor
         .state()
         .snapshot()
@@ -646,7 +665,12 @@ fn current_snapshot(monitor: &FixtureMonitor) -> Result<SnapshotResponse, String
     Ok(SnapshotResponse::from_snapshot(snapshot))
 }
 
-fn refresh_snapshot(monitor: &mut FixtureMonitor) -> Result<SnapshotResponse, String> {
+fn refresh_snapshot<S: ProcessSource>(
+    monitor: &mut ProcessApplication<S>,
+) -> Result<SnapshotResponse, String>
+where
+    S::Error: std::fmt::Display,
+{
     let snapshot = monitor.refresh().map_err(|error| error.to_string())?;
     Ok(SnapshotResponse::from_snapshot(snapshot))
 }
@@ -712,9 +736,9 @@ mod tests {
     };
     use crate::fixture::initialized_monitor;
     use procorbit_core::{
-        ApplicationAttribution, ApplicationAttributionUnknownReason, Metric, MetricStatus,
-        ParentResolution, ProcessIdentity, WorkloadRole, WorkloadRoleAttribution,
-        WorkloadRoleUnknownReason,
+        ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
+        ApplicationIdentityEvidenceSource, Metric, MetricStatus, ParentResolution, ProcessIdentity,
+        WorkloadRole, WorkloadRoleAttribution, WorkloadRoleUnknownReason,
     };
 
     fn row_by_pid(rows: &[serde_json::Value], pid: u32) -> &serde_json::Value {
@@ -1327,5 +1351,65 @@ mod tests {
         );
         assert_eq!(before["sequence"], 4);
         assert_eq!(before["sampledAtUnixMs"], 25_000);
+    }
+
+    #[test]
+    fn ipc_preserves_windows_aumid_and_conflicting_provenance_without_hardcoding() {
+        let aumid_identity = ApplicationIdentity::new(
+            "windows:aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "Windows application (Contoso.Editor_8wekyb3d8bbwe!App)",
+        )
+        .expect("nonempty AUMID identity");
+        let aumid_response = application_attribution_response(
+            &ApplicationAttribution::Attributed {
+                identity: aumid_identity,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            },
+            true,
+        );
+        assert_eq!(
+            serde_json::to_value(aumid_response).expect("AUMID attribution serializes"),
+            serde_json::json!({
+                "kind": "attributed",
+                "identity": {
+                    "id": "windows:aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+                    "displayName": "Windows application (Contoso.Editor_8wekyb3d8bbwe!App)"
+                },
+                "evidenceSource": "windowsAumid"
+            }),
+        );
+
+        let mixed_provenance = application_attribution_response(
+            &ApplicationAttribution::Unknown(
+                ApplicationAttributionUnknownReason::ConflictingEvidenceSource,
+            ),
+            true,
+        );
+        assert_eq!(
+            serde_json::to_value(mixed_provenance).expect("conflicting provenance serializes"),
+            serde_json::json!({
+                "kind": "unknown",
+                "reason": "conflictingEvidenceSource"
+            }),
+        );
+
+        let stale_aumid = application_attribution_response(
+            &ApplicationAttribution::Attributed {
+                identity: ApplicationIdentity::new(
+                    "windows:aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+                    "Windows application (Contoso.Editor_8wekyb3d8bbwe!App)",
+                )
+                .expect("nonempty AUMID identity"),
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            },
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(stale_aumid).expect("stale AUMID attribution serializes"),
+            serde_json::json!({
+                "kind": "stale",
+                "reason": "rowNotObserved"
+            }),
+        );
     }
 }

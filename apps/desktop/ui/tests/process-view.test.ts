@@ -1662,3 +1662,100 @@ test("unavailable-reading filter excludes unsupported private working set fields
   assert.equal(hasUnavailableReading(fixtureRow, 15_000), false);
   assert.deepEqual(filterProcesses([fixtureRow], "", "all", "unavailable", 15_000), []);
 });
+
+test("application attribution IPC validates windowsAumid provenance and conflicting provenance conservatively", () => {
+  const baseRow = {
+    pid: 7_100,
+    startedAtFiletimeTicks: "133485408000000001",
+    startedAtUnixMs: 1_704_067_200_000,
+    identityVerified: true,
+    observedInSnapshot: true,
+    relationship: { kind: "noEvidence" },
+    workloadRoleAttribution: { kind: "unknown", reason: "missingEvidence" },
+    workspaceAssociation: { kind: "unavailable", reason: "evidenceNotCollected" },
+    name: "editor.exe",
+    cpu: metric(2.5),
+    memoryRss: metric(10_000_000),
+    memoryPrivateCommit: metric(5_000_000),
+    memoryPrivateWorkingSet: metric(null, null, "Unavailable"),
+  };
+
+  const aumidSnapshot = parseProcessSnapshot({
+    sequence: 10,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [
+      {
+        ...baseRow,
+        applicationAttribution: {
+          kind: "attributed",
+          identity: {
+            id: "windows:aumid:Contoso.Editor!App",
+            displayName: "Windows application (Contoso.Editor!App)",
+          },
+          evidenceSource: "windowsAumid",
+        },
+      },
+      {
+        ...baseRow,
+        pid: 7_101,
+        startedAtFiletimeTicks: "133485408000000002",
+        applicationAttribution: {
+          kind: "unknown",
+          reason: "conflictingEvidenceSource",
+        },
+      },
+    ],
+  });
+
+  assert.deepEqual(aumidSnapshot.processes[0]?.applicationAttribution, {
+    kind: "attributed",
+    identity: {
+      id: "windows:aumid:Contoso.Editor!App",
+      displayName: "Windows application (Contoso.Editor!App)",
+    },
+    evidenceSource: "windowsAumid",
+  });
+  assert.deepEqual(aumidSnapshot.processes[1]?.applicationAttribution, {
+    kind: "unknown",
+    reason: "conflictingEvidenceSource",
+  });
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 11,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [
+      {
+        ...baseRow,
+        applicationAttribution: {
+          kind: "tentative",
+          identity: {
+            id: "windows:aumid:Contoso.Editor!App",
+            displayName: "Windows application (Contoso.Editor!App)",
+          },
+          evidenceSource: "windowsAumid",
+        },
+      },
+    ],
+  }), /unsupported application evidence source/);
+
+  assert.throws(() => parseProcessSnapshot({
+    sequence: 12,
+    sampledAtUnixMs: 15_000,
+    complete: true,
+    processes: [
+      {
+        ...baseRow,
+        applicationAttribution: {
+          kind: "attributed",
+          identity: {
+            id: "fixture.unknown",
+            displayName: "Unknown Source",
+          },
+          evidenceSource: "inferredFromName",
+        },
+      },
+    ],
+  }), /unsupported application evidence source/);
+});

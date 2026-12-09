@@ -177,25 +177,30 @@ invalid, or future metric timestamps without calling them fresh.
 
 Application attribution is a separate Rust-core fact. An opaque
 `ApplicationIdentity` and its display label are carried by evidence bound to
-one exact `ProcessIdentity`; the resolver returns explicit attribution,
-tentative attribution, conflicting candidates, or unknown for missing or stale
-evidence or an unverified process lifetime. PID equality cannot verify
-application evidence when creation time is missing or zero. Process names,
-basenames, PIDs, and parent links do not create
-application identity. The controlled fixture supplies explicit or tentative
-synthetic evidence. The Windows source supplies explicit OS-reported AUMID
-evidence only when the API succeeds for a verified lifetime; it does not infer
-membership from executable names or ancestry. AUMID evidence identifies an
-application-model identity but does not establish ownership, trust, or a
-localized display name. The Windows source remains unconnected to desktop
-runtime and fixture IPC. Snapshot IPC preserves existing fixture evidence
-states, and application grouping includes only currently observed, explicitly
-attributed rows. Tentative, conflicting, unknown, and retained rows stay
-outside application groups. Existing display-name grouping remains a separate
-convenience view and does not verify an application. The current source does
-not support workspace attribution or exhaustive real-world application
-identity, and collects no command lines, environment variables, package
-manifests, or retained full executable paths.
+one exact `ProcessIdentity`; the resolver preserves explicit evidence
+provenance (`SyntheticFixture` or `WindowsAumid`) end-to-end through snapshot
+state, IPC (`"syntheticFixture"` or `"windowsAumid"`), and TypeScript/UI
+validation without inferring provenance from names or IDs. The resolver returns
+explicit attribution, tentative attribution, conflicting candidates, or unknown
+for missing, stale, mixed-provenance (`ConflictingEvidenceSource`), or
+unverified-lifetime evidence. PID equality cannot verify application evidence
+when creation time is missing or zero. Process names, basenames, PIDs, and
+parent links do not create application identity. The controlled fixture
+supplies explicit or tentative synthetic evidence. The Windows source supplies
+explicit OS-reported AUMID evidence only when the API succeeds for a verified
+lifetime; it does not infer membership from executable names or ancestry. AUMID
+evidence identifies an application-model identity but does not establish
+ownership, trust, or a localized display name. The Windows source remains
+unconnected to desktop runtime and fixture IPC; internal desktop snapshot
+helpers reuse the generic `ProcessApplication<S>` seam while Tauri managed
+state and commands remain fixture-typed. Snapshot IPC preserves per-attribution
+provenance, and application grouping includes only currently observed,
+explicitly attributed rows. Tentative, conflicting, unknown, and retained rows
+stay outside application groups. Existing display-name grouping remains a
+separate convenience view and does not verify an application. The current
+source does not support workspace attribution or exhaustive real-world
+application identity, and collects no command lines, environment variables,
+package manifests, or retained full executable paths.
 
 Workload roles are a separate Rust-core fact and do not imply an application
 identity or workspace association. `WorkloadRoleEvidence` carries one

@@ -278,7 +278,7 @@ fn observe_process<A: WindowsApi>(
                 vec![ApplicationIdentityEvidence::new(
                     identity,
                     application,
-                    ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                    ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
                 )]
             })
             .unwrap_or_default()
@@ -643,7 +643,8 @@ impl WindowsApi for SystemWindowsApi {
 mod tests {
     use super::*;
     use procorbit_core::{
-        ApplicationAttribution, ApplicationAttributionUnknownReason, ProcessApplication,
+        ApplicationAttribution, ApplicationAttributionUnknownReason,
+        ApplicationIdentityEvidenceSource, ProcessApplication,
     };
     use std::collections::{HashMap, VecDeque};
     use std::convert::Infallible;
@@ -924,8 +925,11 @@ mod tests {
             .find(|process| process.identity().pid() == 44)
             .unwrap();
         let editor_identity = match first_process.application_attribution() {
-            ApplicationAttribution::Attributed(identity) => identity.clone(),
-            other => panic!("expected explicit AUMID evidence, got {other:?}"),
+            ApplicationAttribution::Attributed {
+                identity,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            } => identity.clone(),
+            other => panic!("expected explicit Windows AUMID evidence, got {other:?}"),
         };
         assert_eq!(first_process.name(), Some("same.exe"));
         assert_eq!(
@@ -939,7 +943,10 @@ mod tests {
         assert!(!editor_identity.display_name().contains("same.exe"));
         assert_eq!(
             second_process.application_attribution(),
-            &ApplicationAttribution::Attributed(editor_identity.clone()),
+            &ApplicationAttribution::Attributed {
+                identity: editor_identity.clone(),
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            },
             "same application IDs group across executable instances",
         );
         assert_eq!(helper_process.name(), Some("editor-helper.exe"));
@@ -961,8 +968,11 @@ mod tests {
         );
         assert_eq!(replacement.name(), Some("same.exe"));
         let worker_identity = match replacement.application_attribution() {
-            ApplicationAttribution::Attributed(identity) => identity,
-            other => panic!("expected replacement AUMID evidence, got {other:?}"),
+            ApplicationAttribution::Attributed {
+                identity,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            } => identity,
+            other => panic!("expected replacement Windows AUMID evidence, got {other:?}"),
         };
         assert_eq!(
             worker_identity.id(),

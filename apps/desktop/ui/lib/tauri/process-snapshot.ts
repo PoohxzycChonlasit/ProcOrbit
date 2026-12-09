@@ -49,11 +49,13 @@ export interface ApplicationIdentityDto {
   readonly displayName: string;
 }
 
+export type ApplicationEvidenceSourceDto = "syntheticFixture" | "windowsAumid";
+
 export type ApplicationAttributionDto =
   | {
       readonly kind: "attributed";
       readonly identity: ApplicationIdentityDto;
-      readonly evidenceSource: "syntheticFixture";
+      readonly evidenceSource: ApplicationEvidenceSourceDto;
     }
   | {
       readonly kind: "tentative";
@@ -63,7 +65,11 @@ export type ApplicationAttributionDto =
   | { readonly kind: "conflicting"; readonly candidates: readonly ApplicationIdentityDto[] }
   | {
       readonly kind: "unknown";
-      readonly reason: "missingEvidence" | "staleEvidence" | "identityUnverified";
+      readonly reason:
+        | "missingEvidence"
+        | "staleEvidence"
+        | "identityUnverified"
+        | "conflictingEvidenceSource";
     }
   | { readonly kind: "stale"; readonly reason: "rowNotObserved" };
 
@@ -467,12 +473,22 @@ function parseApplicationAttribution(value: unknown): ApplicationAttributionDto 
   if (!isRecord(value) || typeof value.kind !== "string") {
     throw new Error("Snapshot contains invalid application attribution.");
   }
-  if (value.kind === "attributed" || value.kind === "tentative") {
+  if (value.kind === "attributed") {
+    if (value.evidenceSource !== "syntheticFixture" && value.evidenceSource !== "windowsAumid") {
+      throw new Error("Snapshot contains an unsupported application evidence source.");
+    }
+    return {
+      kind: "attributed",
+      identity: parseApplicationIdentity(value.identity),
+      evidenceSource: value.evidenceSource,
+    };
+  }
+  if (value.kind === "tentative") {
     if (value.evidenceSource !== "syntheticFixture") {
       throw new Error("Snapshot contains an unsupported application evidence source.");
     }
     return {
-      kind: value.kind,
+      kind: "tentative",
       identity: parseApplicationIdentity(value.identity),
       evidenceSource: "syntheticFixture",
     };
@@ -486,7 +502,9 @@ function parseApplicationAttribution(value: unknown): ApplicationAttributionDto 
     return { kind: "conflicting", candidates };
   }
   if (value.kind === "unknown" && (value.reason === "missingEvidence"
-    || value.reason === "staleEvidence" || value.reason === "identityUnverified")) {
+    || value.reason === "staleEvidence"
+    || value.reason === "identityUnverified"
+    || value.reason === "conflictingEvidenceSource")) {
     return { kind: "unknown", reason: value.reason };
   }
   if (value.kind === "stale" && value.reason === "rowNotObserved") {

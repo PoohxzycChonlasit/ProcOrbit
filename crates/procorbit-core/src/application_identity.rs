@@ -29,12 +29,34 @@ impl ApplicationIdentity {
     }
 }
 
+/// Provenance of an application identity claim.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ApplicationIdentityEvidenceSource {
+    SyntheticFixture,
+    WindowsAumid,
+}
+
 /// Provenance and confidence of an application identity claim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationIdentityEvidenceKind {
     ExplicitSynthetic,
-    ExplicitOperatingSystem,
+    ExplicitWindowsAumid,
     TentativeSynthetic,
+}
+
+impl ApplicationIdentityEvidenceKind {
+    pub const fn evidence_source(self) -> ApplicationIdentityEvidenceSource {
+        match self {
+            Self::ExplicitSynthetic | Self::TentativeSynthetic => {
+                ApplicationIdentityEvidenceSource::SyntheticFixture
+            }
+            Self::ExplicitWindowsAumid => ApplicationIdentityEvidenceSource::WindowsAumid,
+        }
+    }
+
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::ExplicitSynthetic | Self::ExplicitWindowsAumid)
+    }
 }
 
 /// An application claim bound to one exact process lifetime.
@@ -64,12 +86,19 @@ pub enum ApplicationAttributionUnknownReason {
     MissingEvidence,
     StaleEvidence,
     UnverifiedProcessIdentity,
+    ConflictingEvidenceSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ApplicationAttribution {
-    Attributed(ApplicationIdentity),
-    Tentative(ApplicationIdentity),
+    Attributed {
+        identity: ApplicationIdentity,
+        evidence_source: ApplicationIdentityEvidenceSource,
+    },
+    Tentative {
+        identity: ApplicationIdentity,
+        evidence_source: ApplicationIdentityEvidenceSource,
+    },
     Conflicting(Vec<ApplicationIdentity>),
     Unknown(ApplicationAttributionUnknownReason),
 }
@@ -96,14 +125,12 @@ pub(crate) fn resolve_application_attribution(
     }
 
     let mut candidates = BTreeSet::new();
+    let mut sources = BTreeSet::new();
     let mut has_explicit = false;
     for item in evidence {
         candidates.insert(item.application.clone());
-        has_explicit |= matches!(
-            item.kind,
-            ApplicationIdentityEvidenceKind::ExplicitSynthetic
-                | ApplicationIdentityEvidenceKind::ExplicitOperatingSystem
-        );
+        sources.insert(item.kind.evidence_source());
+        has_explicit |= item.kind.is_explicit();
     }
 
     if candidates.len() > 1 {
@@ -114,10 +141,26 @@ pub(crate) fn resolve_application_attribution(
             ApplicationAttributionUnknownReason::MissingEvidence,
         );
     };
+    if sources.len() > 1 {
+        return ApplicationAttribution::Unknown(
+            ApplicationAttributionUnknownReason::ConflictingEvidenceSource,
+        );
+    }
+    let Some(evidence_source) = sources.into_iter().next() else {
+        return ApplicationAttribution::Unknown(
+            ApplicationAttributionUnknownReason::MissingEvidence,
+        );
+    };
     if has_explicit {
-        ApplicationAttribution::Attributed(identity)
+        ApplicationAttribution::Attributed {
+            identity,
+            evidence_source,
+        }
     } else {
-        ApplicationAttribution::Tentative(identity)
+        ApplicationAttribution::Tentative {
+            identity,
+            evidence_source,
+        }
     }
 }
 
@@ -153,7 +196,10 @@ mod tests {
 
         assert_eq!(
             resolve_application_attribution(process, &evidence),
-            ApplicationAttribution::Attributed(app)
+            ApplicationAttribution::Attributed {
+                identity: app,
+                evidence_source: ApplicationIdentityEvidenceSource::SyntheticFixture,
+            }
         );
     }
 
@@ -169,7 +215,10 @@ mod tests {
 
         assert_eq!(
             resolve_application_attribution(process, &evidence),
-            ApplicationAttribution::Tentative(app)
+            ApplicationAttribution::Tentative {
+                identity: app,
+                evidence_source: ApplicationIdentityEvidenceSource::SyntheticFixture,
+            }
         );
     }
 
@@ -183,16 +232,44 @@ mod tests {
         let evidence = [evidence(
             process,
             app.clone(),
-            ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+            ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
         )];
 
         assert_eq!(
             resolve_application_attribution(process, &evidence),
-            ApplicationAttribution::Attributed(app)
+            ApplicationAttribution::Attributed {
+                identity: app,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            }
         );
         assert_eq!(
             resolve_application_attribution(process_identity(4_200, 101), &evidence),
             ApplicationAttribution::Unknown(ApplicationAttributionUnknownReason::StaleEvidence),
+        );
+    }
+
+    #[test]
+    fn mixed_provenance_for_same_identity_remains_conservatively_unknown() {
+        let process = process_identity(4_200, 100);
+        let app = application("shared.id", "Shared App");
+        let evidence = [
+            evidence(
+                process,
+                app.clone(),
+                ApplicationIdentityEvidenceKind::ExplicitSynthetic,
+            ),
+            evidence(
+                process,
+                app,
+                ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_application_attribution(process, &evidence),
+            ApplicationAttribution::Unknown(
+                ApplicationAttributionUnknownReason::ConflictingEvidenceSource
+            ),
         );
     }
 
@@ -208,7 +285,7 @@ mod tests {
             &[evidence(
                 first_process,
                 first.clone(),
-                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
             )],
         );
         let second_attribution = resolve_application_attribution(
@@ -216,14 +293,23 @@ mod tests {
             &[evidence(
                 second_process,
                 second.clone(),
-                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
             )],
         );
 
-        assert_eq!(first_attribution, ApplicationAttribution::Attributed(first));
+        assert_eq!(
+            first_attribution,
+            ApplicationAttribution::Attributed {
+                identity: first,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            }
+        );
         assert_eq!(
             second_attribution,
-            ApplicationAttribution::Attributed(second)
+            ApplicationAttribution::Attributed {
+                identity: second,
+                evidence_source: ApplicationIdentityEvidenceSource::WindowsAumid,
+            }
         );
         assert_ne!(first_attribution, second_attribution);
     }
@@ -267,12 +353,12 @@ mod tests {
             evidence(
                 process,
                 second.clone(),
-                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
             ),
             evidence(
                 process,
                 first.clone(),
-                ApplicationIdentityEvidenceKind::ExplicitOperatingSystem,
+                ApplicationIdentityEvidenceKind::ExplicitWindowsAumid,
             ),
         ];
 

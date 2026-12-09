@@ -13,6 +13,7 @@ pub use application::{ProcessApplication, RefreshError};
 pub use application_identity::{
     ApplicationAttribution, ApplicationAttributionUnknownReason, ApplicationIdentity,
     ApplicationIdentityEvidence, ApplicationIdentityEvidenceKind,
+    ApplicationIdentityEvidenceSource,
 };
 pub use identity::ProcessIdentity;
 pub use metrics::{
